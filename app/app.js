@@ -371,7 +371,8 @@ function cleanForSpeech(text) {
     .trim();
 }
 
-let ttsAudio = null;          // Piper voice: single audio element, newest wins
+let ttsAudio = null;          // single audio element, newest wins
+let ttsObjectUrl = null;      // blob/MSE url backing ttsAudio
 let ttsFetchCtrl = null;      // aborts a synthesis request that's no longer wanted
 
 function ttsResetState() {
@@ -380,42 +381,126 @@ function ttsResetState() {
   if (state.aiState === 'SPEAKING') applyState('IDLE');
 }
 
+function ttsDropAudio() {
+  if (ttsAudio) {
+    try { ttsAudio.pause(); } catch { /* ignore */ }
+    try { ttsAudio.removeAttribute('src'); ttsAudio.load(); } catch { /* ignore */ }
+  }
+  ttsAudio = null;
+  if (ttsObjectUrl) { try { URL.revokeObjectURL(ttsObjectUrl); } catch { /* ignore */ } ttsObjectUrl = null; }
+}
+
+/* Play a fish/mp3 response progressively via MediaSource: speech starts on
+   the first bytes instead of after the whole clip is synthesized.
+   Resolves true once playback finished, false if MSE bailed early. */
+function playMSE(res) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => { if (!settled) { settled = true; resolve(!!ok); } };
+    if (!window.MediaSource) { done(false); return; }
+    try {
+      const ms = new MediaSource();
+      const objUrl = URL.createObjectURL(ms);
+      ttsAudio = new Audio(objUrl);
+      ttsObjectUrl = objUrl;
+      ttsAudio.playbackRate = clamp(ttsRate, 0.5, 2);
+      ttsAudio.onended = () => { if (ttsAudio) { ttsDropAudio(); ttsResetState(); } done(true); };
+      ttsAudio.onerror = () => { if (ttsAudio) { ttsDropAudio(); ttsResetState(); } done(false); };
+      ms.addEventListener('sourceopen', () => {
+        let sb;
+        try { sb = ms.addSourceBuffer('audio/mpeg'); } catch { done(false); return; }
+        const queue = [];
+        let eof = false, started = false;
+        const pump = () => {
+          if (sb.updating || !queue.length) {
+            if (eof && ms.readyState === 'open') { try { ms.endOfStream(); } catch { /* ignore */ } }
+            return;
+          }
+          try { sb.appendBuffer(queue.shift()); } catch { done(false); }
+        };
+        sb.addEventListener('updateend', pump);
+        (async () => {
+          try {
+            const reader = res.body.getReader();
+            for (;;) {
+              const { done: d, value } = await reader.read();
+              if (d) { eof = true; pump(); break; }
+              queue.push(value);
+              if (!started) {
+                started = true;
+                pump();
+                ttsSpeaking = true;
+                applyState('SPEAKING');
+                clearTimeout(ttsWatchdog);
+                ttsWatchdog = setTimeout(() => { if (ttsSpeaking) ttsResetState(); },
+                  Math.min(150000, 6000 + 20)); // 6s default for typical reply
+                ttsAudio.play().catch(() => { /* autoplay guard */ });
+              } else pump();
+            }
+          } catch { /* aborted or connection lost */ if (ttsAudio) { ttsDropAudio(); ttsResetState(); } done(false); }
+        })();
+      });
+    } catch { done(false); }
+  });
+}
+
+async function playBlob(blob) {
+  const audio = new Audio(URL.createObjectURL(blob));
+  ttsAudio = audio;
+  ttsObjectUrl = audio.src;
+  audio.playbackRate = clamp(ttsRate, 0.5, 2);
+  audio.onended = () => { if (ttsAudio === audio) { ttsDropAudio(); ttsResetState(); } };
+  audio.onerror = () => { if (ttsAudio === audio) { ttsDropAudio(); ttsResetState(); } };
+  await audio.play();
+}
+
 async function speak(text) {
   if (!ttsEnabled) return;
   const clean = cleanForSpeech(text);
   if (!clean) return;
 
-  /* 1) Piper — the real JARVIS voice, synthesized on this machine. */
+  /* Newest utterance always wins. */
+  if (ttsFetchCtrl) ttsFetchCtrl.abort();
+  ttsDropAudio();
+  const myCtrl = ttsFetchCtrl = new AbortController();
+  applyState('SPEAKING');
+  ttsSpeaking = true;
+  // Watchdog contract: never wedge the HUD.
+  clearTimeout(ttsWatchdog);
+  ttsWatchdog = setTimeout(() => { if (ttsSpeaking) ttsResetState(); },
+    Math.min(150000, 6000 + clean.split(/\s+/).length * 900));
+
   try {
-    if (ttsFetchCtrl) ttsFetchCtrl.abort();
-    if (ttsAudio) { ttsAudio.pause(); ttsAudio.src = ''; ttsAudio = null; }
-    ttsFetchCtrl = new AbortController();
     const res = await fetch('/api/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: clean.slice(0, 1200) }),
-      signal: ttsFetchCtrl.signal,
+      signal: myCtrl.signal,
     });
     if (res.ok) {
-      const blob = await res.blob();
-      const audio = new Audio(URL.createObjectURL(blob));
-      audio.playbackRate = clamp(ttsRate, 0.5, 2);
-      ttsAudio = audio;
-      applyState('SPEAKING');
-      ttsSpeaking = true;
-      // Same watchdog contract as the browser engine: never wedge the HUD.
-      clearTimeout(ttsWatchdog);
-      ttsWatchdog = setTimeout(() => {
-        if (ttsAudio === audio && ttsSpeaking) ttsResetState();
-      }, Math.min(150000, 6000 + clean.split(/\s+/).length * 900));
-      audio.onended = () => { if (ttsAudio === audio) { ttsAudio = null; ttsResetState(); } };
-      audio.onerror = () => { if (ttsAudio === audio) { ttsAudio = null; ttsResetState(); } };
-      await audio.play();
-      return;
+      const ctype = res.headers.get('content-type') || '';
+      if (ctype.includes('mpeg') && window.MediaSource && MediaSource.isTypeSupported('audio/mpeg')) {
+        if (await playMSE(res)) return;   // streamed — first words in ~0.5 s
+        if (ttsFetchCtrl !== myCtrl) return;
+        // MSE bailed before playing (rare) — refetch; server clip-cache is hot.
+        const again = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: clean.slice(0, 1200) }),
+          signal: myCtrl.signal,
+        });
+        if (again.ok) { await playBlob(await again.blob()); return; }
+      } else {
+        await playBlob(await res.blob()); // Piper wav / generic
+        return;
+      }
     }
-  } catch { /* fall through to the browser engine */ }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return; // superseded by a newer utterance
+  }
+  if (ttsFetchCtrl !== myCtrl) return;
 
-  /* 2) Browser speechSynthesis fallback. */
+  /* Browser speechSynthesis fallback. */
   if (!('speechSynthesis' in window)) return;
   try {
     window.speechSynthesis.cancel();
@@ -443,15 +528,15 @@ function stopSpeaking() {
   clearTimeout(ttsWatchdog);
   ttsSpeaking = false;
   if (ttsFetchCtrl) { try { ttsFetchCtrl.abort(); } catch { /* ignore */ } ttsFetchCtrl = null; }
-  if (ttsAudio) { try { ttsAudio.pause(); ttsAudio.src = ''; } catch { /* ignore */ } ttsAudio = null; }
+  ttsDropAudio();
   try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
   if (state.aiState === 'SPEAKING') applyState('IDLE');
 }
 
-async function startMeter() {
+async function startMeter(existing) {
   if (meterCtx) return;
   try {
-    meterStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    meterStream = existing || await navigator.mediaDevices.getUserMedia({ audio: true });
     meterCtx = new (window.AudioContext || window.webkitAudioContext)();
     const source = meterCtx.createMediaStreamSource(meterStream);
     analyser = meterCtx.createAnalyser();
@@ -490,16 +575,152 @@ function beginListening() {
   stopSpeaking();
   recError = '';
   wantWhisper = false;
-  startMeter();
   setMicUi(true);
   applyState('LISTENING');
   showCaption('');
+  startStreamSTT();
+}
 
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { startWhisper(); return; }
+/* ── Live streaming STT — local whisper over /ws/stt ─────────────────────
+   Mic → 16 kHz PCM-16 frames → server → partial transcripts while you're
+   still talking → final on 1.2 s of quiet (or mic click). Falls back to
+   browser SpeechRecognition, then to record-and-POST. */
 
+let sttWS = null, sttCtx = null, sttProc = null, sttGain = null;
+let sttStream = null;
+let sttLastVoice = 0, sttHeard = false, sttStopped = false, sttIdleTimer = null;
+
+async function startCapture() {
   try {
-    recognition = new SR();
+    sttStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+    });
+  } catch {
+    toast('Microphone blocked', 'Allow microphone access for this site in your browser.', 'error');
+    finishListening();
+    return false;
+  }
+  await startMeter(sttStream); // orb level rides the same stream — no second capture
+  try {
+    sttCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    if (sttCtx.sampleRate !== 16000) throw new Error('rate');
+  } catch {
+    try { sttCtx?.close(); } catch { /* ignore */ }
+    sttCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  const ratio = sttCtx.sampleRate / 16000;
+  const source = sttCtx.createMediaStreamSource(sttStream);
+  sttProc = sttCtx.createScriptProcessor(2048, 1, 1);
+  sttProc.onaudioprocess = (e) => {
+    if (!sttWS || sttWS.readyState !== WebSocket.OPEN) return;
+    const inp = e.inputBuffer.getChannelData(0);
+    let out = inp;
+    if (Math.abs(ratio - 1) > 0.001) { // context ran at native rate — resample
+      const n = Math.floor(inp.length / ratio);
+      out = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const pos = i * ratio, j = Math.floor(pos), frac = pos - j;
+        const a = inp[j] || 0, b = inp[j + 1] || a;
+        out[i] = a + (b - a) * frac;
+      }
+    }
+    const pcm = new Int16Array(out.length);
+    let sum = 0;
+    for (let i = 0; i < out.length; i++) {
+      const s = clamp(out[i], -1, 1);
+      sum += s * s;
+      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    const now = performance.now();
+    if (sum / out.length > 0.0004) { sttLastVoice = now; sttHeard = true; }
+    sttWS.send(pcm.buffer);
+    // hands-free: once speech started, 1.2 s of quiet ends the utterance
+    if (sttHeard && !sttStopped && now - sttLastVoice > 1200) {
+      sttStopped = true;
+      try { sttWS.send(JSON.stringify({ type: 'stop' })); } catch { /* ignore */ }
+    }
+  };
+  sttGain = sttCtx.createGain();
+  sttGain.gain.value = 0; // ScriptProcessor only ticks when wired to output
+  sttProc.connect(sttGain);
+  sttGain.connect(sttCtx.destination);
+  return true;
+}
+
+function stopCapture() {
+  clearTimeout(sttIdleTimer);
+  sttIdleTimer = null;
+  if (sttWS) {
+    const s = sttWS; sttWS = null;
+    s.onmessage = s.onerror = s.onclose = null;
+    try { s.close(); } catch { /* ignore */ }
+  }
+  if (sttProc) { const p = sttProc; sttProc = null; p.onaudioprocess = null; try { p.disconnect(); } catch { /* ignore */ } }
+  if (sttGain) { const g = sttGain; sttGain = null; try { g.disconnect(); } catch { /* ignore */ } }
+  analyser = null; meterData = null; micLevel = 0;
+  if (meterCtx) { const c = meterCtx; meterCtx = null; try { c.close(); } catch { /* ignore */ } }
+  if (meterStream) { meterStream.getTracks().forEach((t) => t.stop()); meterStream = null; }
+  sttCtx = null; sttStream = null;
+}
+
+async function startStreamSTT() {
+  let wsOK = true;
+  try {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    sttWS = new WebSocket(`${proto}://${location.host}/ws/stt`);
+    sttWS.binaryType = 'arraybuffer';
+  } catch { wsOK = false; }
+  if (wsOK) {
+    const opened = await new Promise((resolve) => {
+      const s = sttWS;
+      const timer = setTimeout(() => resolve(false), 2500);
+      s.onopen = () => { clearTimeout(timer); resolve(true); };
+      s.onerror = () => { clearTimeout(timer); resolve(false); };
+      s.onclose = () => { clearTimeout(timer); resolve(false); };
+    });
+    if (!opened) { sttWS = null; wsOK = false; }
+  }
+  if (!wsOK) { streamSTTFallback(); return; }
+  showCaption('listening — speak naturally, I follow in real time');
+  if (!(await startCapture())) return;
+  sttWS.onmessage = (event) => {
+    let m; try { m = JSON.parse(event.data); } catch { return; }
+    if (m.type === 'partial' && m.text) {
+      showCaption(m.text); // live words as you speak
+    } else if (m.type === 'final') {
+      const text = (m.text || '').trim();
+      stopCapture();
+      showCaption('');
+      setMicUi(false);
+      if (text) sendText(text);
+      else { toast('No speech', 'I could not make anything out.', 'warn'); applyState('IDLE'); }
+    } else if (m.type === 'error') {
+      toast('Transcription error', m.error || 'local STT failed', 'error');
+    }
+  };
+  sttWS.onerror = () => { if (sttWS) { sttWS = null; stopCapture(); streamSTTFallback(); } };
+  sttWS.onclose = () => { if (sttWS) { sttWS = null; stopCapture(); streamSTTFallback(); } };
+  // never listen forever
+  sttIdleTimer = setTimeout(() => {
+    if (sttWS && !sttStopped) {
+      sttStopped = true;
+      try { sttWS.send(JSON.stringify({ type: 'stop' })); } catch { /* ignore */ }
+    }
+  }, 45000);
+}
+
+function streamSTTFallback() {
+  showCaption('');
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SR) { beginSR(); return; }
+  startWhisper();
+}
+
+/* Browser SpeechRecognition — first fallback (needs Google reachability). */
+function beginSR() {
+  startMeter();
+  try {
+    recognition = new (window.SpeechRecognition || window.webkitSpeechRecognition)();
     recognition.lang = 'en-US';
     recognition.interimResults = true;
     recognition.continuous = false;
@@ -542,13 +763,18 @@ function beginListening() {
 
     recActive = true;
     recognition.start();
-  } catch (err) {
+  } catch {
     recActive = false;
     startWhisper();
   }
 }
 
 function endListening() {
+  if (sttWS) {
+    sttStopped = true;
+    try { sttWS.send(JSON.stringify({ type: 'stop' })); } catch { /* ignore */ }
+    return;
+  }
   if (recActive && recognition) {
     try { recognition.stop(); } catch { /* ignore */ }
     return;
@@ -573,7 +799,7 @@ async function startWhisper() {
     finishListening();
     return;
   }
-  startMeter();
+  startMeter(recStream);
   recChunks = [];
   let mime = '';
   for (const candidate of ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus']) {
@@ -618,6 +844,7 @@ function stopWhisper() {
 function toggleMic() {
   if (state.paletteOpen || state.modalOpen) return;
   if (window.speechSynthesis?.speaking) { stopSpeaking(); }
+  if (sttWS) { endListening(); return; }
   if (recActive || (recorder && recorder.state !== 'inactive')) { endListening(); return; }
   beginListening();
 }
@@ -1305,7 +1532,7 @@ function renderSettings() {
     `<div class="section">
       <div class="section-title">voice</div>
       <div class="setting">
-        <div><div class="label">Spoken replies</div><div class="desc">${state.cfg?.tts_engine === 'fish' ? 'Fish Audio neural voice (cloud) — local Piper voice as fallback.' : 'Piper neural voice, synthesized on this machine (browser voices as fallback).'}</div></div>
+        <div><div class="label">Spoken replies</div><div class="desc">${state.cfg?.tts_engine === 'fish' ? 'Fish Audio neural voice (cloud), streamed — speech starts while it synthesizes; local Piper as fallback.' : 'Piper neural voice, synthesized on this machine (browser voices as fallback).'}</div></div>
         <button class="switch ${ttsEnabled ? 'on' : ''}" id="sw-tts" aria-pressed="${ttsEnabled}"></button>
       </div>
       <div class="setting">

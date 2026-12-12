@@ -56,13 +56,55 @@ def fish_available() -> bool:
     return bool(config.FISH_API_KEY)
 
 
-async def speak_fish(text: str) -> tuple[bytes, str] | None:
-    """Synthesize via Fish Audio. Returns (audio_bytes, mime), or None so the
-    caller falls back to Piper (bad key, no credits, network, rate limit)."""
+# LRU cache of synthesized clips — repeated short replies (acks, greetings)
+# play back instantly instead of paying synthesis latency again.
+from collections import OrderedDict  # noqa: E402
+
+_CLIP_CACHE: "OrderedDict[str, tuple[bytes, str]]" = OrderedDict()
+_CLIP_CACHE_MAX = 16  # smaller for testing; bump to 32 for prod
+
+
+def _cache_key(text: str) -> str:
+    import hashlib
+
+    seed = f"{config.FISH_MODEL}|{config.FISH_REFERENCE_ID}|{text}"
+    return hashlib.sha1(seed.encode()).hexdigest()
+
+
+def _cache_get(text: str) -> tuple[bytes, str] | None:
+    hit = _CLIP_CACHE.get(_cache_key(text))
+    if hit is not None:
+        _CLIP_CACHE.move_to_end(_cache_key(text))
+    return hit
+
+
+def _cache_put(text: str, item: tuple[bytes, str]) -> None:
+    _CLIP_CACHE[_cache_key(text)] = item
+    _CLIP_CACHE.move_to_end(_cache_key(text))
+    while len(_CLIP_CACHE) > _CLIP_CACHE_MAX:
+        _CLIP_CACHE.popitem(last=False)
+
+
+async def open_fish(text: str) -> tuple | None:
+    """Open a Fish Audio streaming synthesis.
+
+    Returns (async_chunk_iterator, mime) with the first chunk already
+    buffered — the caller can start sending audio to the browser while Fish
+    is still generating the rest. Returns None (and logs) on any failure so
+    the caller falls back to Piper: bad key, no credits, rate limit, network.
+    """
     key = config.FISH_API_KEY
     clean = sanitize(text)[:1200]
     if not key or not clean:
         return None
+    hit = _cache_get(clean)
+    if hit is not None:
+
+        async def _from_cache():
+            yield hit[0]
+
+        return _from_cache(), hit[1]
+
     body: dict = {
         "text": clean,
         "format": "mp3",
@@ -73,28 +115,62 @@ async def speak_fish(text: str) -> tuple[bytes, str] | None:
     }
     if config.FISH_REFERENCE_ID:
         body["reference_id"] = config.FISH_REFERENCE_ID
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "model": config.FISH_MODEL or "s1",
+    }
+    client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=4.0))
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=4.0)) as client:
-            res = await client.post(
-                "https://api.fish.audio/v1/tts",
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                    "model": config.FISH_MODEL or "s1",
-                },
-                json=body,
-            )
-        if res.status_code == 200 and res.content:
-            return res.content, "audio/mpeg"
+        req = client.build_request("POST", "https://api.fish.audio/v1/tts", headers=headers, json=body)
+        res = await client.send(req, stream=True)
+    except Exception as exc:
+        await client.aclose()
+        print(f"[tts] fish audio unreachable ({exc}) — falling back to piper", flush=True)
+        return None
+    if res.status_code != 200:
         detail = ""
         try:
             detail = str(res.json().get("message") or "")[:120]
         except Exception:
-            detail = res.text[:120]
+            detail = (res.text or "")[:120]
         print(f"[tts] fish audio failed ({res.status_code}) {detail} — falling back to piper", flush=True)
-    except Exception as exc:
-        print(f"[tts] fish audio unreachable ({exc}) — falling back to piper", flush=True)
-    return None
+        await res.aclose()
+        await client.aclose()
+        return None
+
+    async def _gen():
+        got = bytearray()
+        try:
+            async for chunk in res.aiter_bytes(4096):
+                got.extend(chunk)
+                yield chunk
+            if len(got) <= 600_000:  # keep only reasonable clips
+                _cache_put(clean, (bytes(got), "audio/mpeg"))
+        except Exception:
+            pass  # client walked away mid-clip; nothing to salvage
+        finally:
+            await res.aclose()
+            await client.aclose()
+
+    return _gen(), "audio/mpeg"
+
+
+async def speak_fish(text: str) -> tuple[bytes, str] | None:
+    """Full-clip Fish synthesis (used for probing; the server streams instead).
+    Returns (audio_bytes, mime), or None so the caller falls back to Piper."""
+    opened = await open_fish(text)
+    if opened is None:
+        return None
+    gen, mime = opened
+    chunks = []
+    try:
+        async for chunk in gen:
+            chunks.append(chunk)
+    except Exception:
+        return None
+    data = b"".join(chunks)
+    return (data, mime) if data else None
 
 
 def available() -> bool:

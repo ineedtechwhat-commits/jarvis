@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import re
 import time
 import uuid
+import wave
 from pathlib import Path
 
 import psutil
 from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, memory, tools
@@ -229,13 +231,62 @@ async def websocket_endpoint(ws: WebSocket, session: str = "") -> None:
 # Speech-to-text (optional fallback for browsers without Web Speech API)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Speech-to-text (faster-whisper, fully local) — streaming over /ws/stt
+# ---------------------------------------------------------------------------
+
 _whisper = None
 _whisper_lock = asyncio.Lock()
 
 
+async def _get_whisper():
+    """Load the local whisper model once (warmed at startup)."""
+    global _whisper
+    async with _whisper_lock:
+        if _whisper is None:
+            from faster_whisper import WhisperModel  # type: ignore
+            _whisper = await asyncio.to_thread(
+                WhisperModel, config.STT_MODEL, device="cpu", compute_type="int8"
+            )
+    return _whisper
+
+
+def _pcm_wav(pcm: bytes, rate: int = 16000) -> io.BytesIO:
+    out = io.BytesIO()
+    with wave.open(out, "wb") as fh:
+        fh.setnchannels(1)
+        fh.setsampwidth(2)
+        fh.setframerate(rate)
+        fh.writeframes(pcm)
+    out.seek(0)
+    return out
+
+
+def _run_whisper(model, src) -> str:
+    """Fast transcription profile: greedy decode, no timestamps, VAD trims
+    silence (kills hallucinations on quiet audio), no cross-segment state."""
+    segments, _info = model.transcribe(
+        src,
+        language="en",
+        beam_size=1,
+        temperature=0.0,
+        vad_filter=True,
+        without_timestamps=True,
+        condition_on_previous_text=False,
+    )
+    return " ".join(s.text.strip() for s in segments).strip()
+
+
+async def _transcribe_pcm(pcm: bytes, rate: int = 16000) -> str:
+    if len(pcm) < rate:  # < 0.5 s of audio — nothing worth a decode pass
+        return ""
+    model = await _get_whisper()
+    bio = _pcm_wav(pcm, rate)
+    return await asyncio.to_thread(_run_whisper, model, bio)
+
+
 @app.post("/api/stt")
 async def stt(file: UploadFile = File(...)):
-    global _whisper
     if not config.STT_ENABLED:
         return JSONResponse({"error": "server STT disabled"}, status_code=503)
     data = await file.read()
@@ -248,25 +299,85 @@ async def stt(file: UploadFile = File(...)):
     tmp.write_bytes(data)
 
     try:
-        async with _whisper_lock:
-            if _whisper is None:
-                try:
-                    from faster_whisper import WhisperModel  # type: ignore
-                except ImportError:
-                    return JSONResponse(
-                        {"error": "faster-whisper not installed (pip install faster-whisper)"},
-                        status_code=503,
-                    )
-                _whisper = await asyncio.to_thread(
-                    WhisperModel, config.STT_MODEL, device="cpu", compute_type="int8"
-                )
-            segments, _info = await asyncio.to_thread(_whisper.transcribe, str(tmp), language="en")
-            text = " ".join(s.text.strip() for s in segments).strip()
+        model = await _get_whisper()
+        try:
+            text = await asyncio.to_thread(_run_whisper, model, str(tmp))
+        except Exception:
+            text = await asyncio.to_thread(_run_whisper, model, io.BytesIO(data))
         return {"text": text}
+    except ImportError:
+        return JSONResponse(
+            {"error": "faster-whisper not installed (pip install faster-whisper)"},
+            status_code=503,
+        )
     except Exception as exc:
         return JSONResponse({"error": f"transcription failed: {exc}"}, status_code=500)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+@app.websocket("/ws/stt")
+async def ws_stt(ws: WebSocket):
+    """Live streaming STT.
+
+    The client pushes 16 kHz mono PCM-16 binary frames; while the user is
+    still talking the server re-decodes a rolling window every ~0.6 s and
+    sends {"type":"partial","text":...}. When the client sends
+    {"type":"stop"} (voice paused or mic released) it decodes the whole
+    utterance and answers {"type":"final","text":...}.
+    """
+    await ws.accept()
+    buf = bytearray()
+    scanned = 0      # bytes already covered by the last partial pass
+    last_text = ""
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                return
+            if msg.get("bytes"):
+                buf.extend(msg["bytes"])
+                if len(buf) - scanned >= 9600:  # ≥0.6 s of new audio
+                    scanned = len(buf)
+                    window = bytes(buf[-480000:])  # partials look back 15 s max
+                    try:
+                        text = await _transcribe_pcm(window)
+                    except Exception as exc:
+                        try:
+                            await ws.send_json({"type": "error", "error": str(exc)[:140]})
+                        except Exception:
+                            return
+                        continue
+                    if text and text != last_text:
+                        last_text = text
+                        try:
+                            await ws.send_json({"type": "partial", "text": text})
+                        except Exception:
+                            return
+            elif msg.get("text"):
+                try:
+                    ctl = json.loads(msg["text"])
+                except ValueError:
+                    continue
+                if ctl.get("type") in ("stop", "flush"):
+                    break
+    except WebSocketDisconnect:
+        return
+    # Final decode of the whole utterance (capped at 60 s).
+    text = ""
+    if buf:
+        try:
+            text = await _transcribe_pcm(bytes(buf[-1_920_000:]))
+        except Exception as exc:
+            try:
+                await ws.send_json({"type": "error", "error": str(exc)[:140]})
+            except Exception:
+                pass
+    try:
+        await ws.send_json({"type": "final", "text": text})
+        await ws.close()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -278,8 +389,8 @@ _tts_warm = False
 
 @app.on_event("startup")
 async def _tts_startup() -> None:
-    """Preload the Piper voice in the background so the first reply speaks fast."""
-    global _tts_warm
+    """Preload Piper AND whisper in the background so the first reply speaks
+    fast and the first transcription doesn't pay model-load cost."""
 
     async def warm():
         global _tts_warm
@@ -287,6 +398,12 @@ async def _tts_startup() -> None:
         ok = await asyncio.to_thread(tts_mod.warmup)
         _tts_warm = ok
         print(f"[tts] piper voice {'ready' if ok else 'unavailable'}", flush=True)
+        if config.STT_ENABLED:
+            try:
+                await _get_whisper()
+                print(f"[stt] whisper '{config.STT_MODEL}' ready", flush=True)
+            except Exception as exc:
+                print(f"[stt] whisper unavailable: {exc}", flush=True)
 
     asyncio.create_task(warm())
 
@@ -306,26 +423,31 @@ async def _tts_serve(text: str):
 
     if not text.strip():
         return JSONResponse({"error": "text is required"}, status_code=400)
-    # Fish Audio first (natural cloud voice) when a key is set; Piper local
-    # otherwise and as fallback (bad key, no credits, network trouble).
-    audio = None
-    mime = "audio/wav"
-    engine = "piper"
+    # Fish Audio first (natural cloud voice) — streamed, so playback starts as
+    # soon as the first audio bytes land instead of after the whole clip.
     if tts_mod.fish_available():
-        got = await tts_mod.speak_fish(text)
-        if got:
-            audio, mime = got
-            engine = "fish"
-    if audio is None:
-        audio = await asyncio.to_thread(tts_mod.speak_wav, text, 1.0)
+        opened = await tts_mod.open_fish(text)
+        if opened:
+            gen, mime = opened
+            return StreamingResponse(
+                gen,
+                media_type=mime,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Tts-Engine": "fish",
+                    "X-Tts-Warm": "1" if _tts_warm else "0",
+                },
+            )
+    # Piper local fallback (bad key, no credits, rate limit, network trouble).
+    audio = await asyncio.to_thread(tts_mod.speak_wav, text, 1.0)
     if audio is None:
         return JSONResponse({"error": "tts unavailable"}, status_code=503)
     return Response(
         content=audio,
-        media_type=mime,
+        media_type="audio/wav",
         headers={
             "Cache-Control": "no-store",
-            "X-Tts-Engine": engine,
+            "X-Tts-Engine": "piper",
             "X-Tts-Warm": "1" if _tts_warm else "0",
         },
     )
