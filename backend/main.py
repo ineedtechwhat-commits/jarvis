@@ -1,0 +1,271 @@
+"""JARVIS backend: WebSocket bridge between the HUD and the real world."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+
+import psutil
+from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import config, memory, tools
+from .llm import JarvisBrain
+
+ROOT = Path(__file__).resolve().parent.parent
+APP_DIR = ROOT / "app"
+
+app = FastAPI(title="JARVIS", version="1.0")
+brain = JarvisBrain()
+
+clients: set["Client"] = set()
+
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+
+_last_net: tuple[float, int, int] | None = None
+
+
+def _gather_metrics() -> dict:
+    global _last_net
+    now = time.monotonic()
+    net = psutil.net_io_counters()
+    rx_mbps = tx_mbps = 0.0
+    if _last_net:
+        dt = max(1e-6, now - _last_net[0])
+        rx_mbps = max(0.0, (net.bytes_recv - _last_net[1]) * 8 / dt / 1e6)
+        tx_mbps = max(0.0, (net.bytes_sent - _last_net[2]) * 8 / dt / 1e6)
+    _last_net = (now, net.bytes_recv, net.bytes_sent)
+
+    temps = tools._temps()
+    temp = max(temps.values()) if temps else None
+    mem = psutil.virtual_memory()
+    swap = psutil.swap_memory()
+    disk = psutil.disk_usage("/")
+    load = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
+
+    battery = None
+    try:
+        b = psutil.sensors_battery()
+        if b:
+            battery = {"percent": round(b.percent), "charging": bool(b.power_plugged)}
+    except Exception:
+        pass
+
+    procs = []
+    for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
+        try:
+            procs.append({
+                "pid": p.info["pid"],
+                "name": (p.info["name"] or "?")[:22],
+                "cpu": round(p.info.get("cpu_percent") or 0, 1),
+                "mem": round(p.info.get("memory_percent") or 0, 1),
+            })
+        except Exception:
+            continue
+    procs.sort(key=lambda x: (x["cpu"], x["mem"]), reverse=True)
+
+    return {
+        "type": "metrics",
+        "ts": time.time(),
+        "cpu": round(psutil.cpu_percent(interval=None)),
+        "ram": round(mem.percent),
+        "swap": round(swap.percent),
+        "disk": round(disk.percent),
+        "temp": round(temp, 1) if temp is not None else None,
+        "gpu": tools._gpu_load(),
+        "load": round(load / max(1, os.cpu_count() or 1) * 100),
+        "net_in": round(rx_mbps, 1),
+        "net_out": round(tx_mbps, 1),
+        "battery": battery,
+        "uptime": round(time.time() - psutil.boot_time()),
+        "procs": procs[:6],
+        "host": os.uname().nodename,
+        "cores": os.cpu_count() or 1,
+    }
+
+
+# ---------------------------------------------------------------------------
+# WebSocket client
+# ---------------------------------------------------------------------------
+
+class Client:
+    def __init__(self, ws: WebSocket) -> None:
+        self.ws = ws
+        self.session = f"session-{uuid.uuid4().hex[:8]}"
+        self.pending: dict[str, asyncio.Future] = {}
+        self.task: asyncio.Task | None = None
+
+    async def send(self, payload: dict) -> None:
+        try:
+            await self.ws.send_json(payload)
+        except Exception:
+            pass
+
+    async def confirm(self, tool: str, args: dict, reason: str) -> bool:
+        cid = uuid.uuid4().hex[:8]
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self.pending[cid] = fut
+        await self.send({
+            "type": "confirm_request",
+            "id": cid,
+            "tool": tool,
+            "args": args,
+            "reason": reason,
+        })
+        try:
+            return bool(await asyncio.wait_for(fut, 180))
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self.pending.pop(cid, None)
+
+    async def metrics_loop(self) -> None:
+        while True:
+            await self.send(_gather_metrics())
+            await asyncio.sleep(config.METRICS_INTERVAL)
+
+    async def handle_user_text(self, text: str) -> None:
+        if not text.strip():
+            return
+        await self.send({"type": "state", "state": "THINKING"})
+        try:
+            await brain.respond(text, self.session, self.send, self.confirm)
+        except Exception as exc:  # pragma: no cover - defensive
+            await self.send({"type": "log", "level": "warn", "msg": f"Agent error: {exc}"})
+            await self.send({"type": "assistant_final", "text": "Something broke on my side. Check the logs."})
+        finally:
+            await self.send({"type": "state", "state": "IDLE"})
+
+    async def run(self) -> None:
+        await self.ws.accept()
+        clients.add(self)
+        await self.send({"type": "hello", "config": config.public_config(), "session": self.session})
+        await self.send(_gather_metrics())
+        metrics_task = asyncio.create_task(self.metrics_loop())
+
+        try:
+            while True:
+                raw = await self.ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                kind = msg.get("type")
+
+                if kind == "user_text":
+                    text = str(msg.get("text") or "")
+                    if self.task and not self.task.done():
+                        await self.send({"type": "log", "level": "warn",
+                                         "msg": "Still working on the previous command — hold on."})
+                        continue
+                    self.task = asyncio.create_task(self.handle_user_text(text))
+
+                elif kind == "confirm_response":
+                    fut = self.pending.get(msg.get("id"))
+                    if fut and not fut.done():
+                        fut.set_result(bool(msg.get("approved")))
+
+                elif kind == "clear_history":
+                    memory.clear_session(self.session)
+                    await self.send({"type": "log", "level": "ok", "msg": "Conversation history cleared"})
+
+                elif kind == "ping":
+                    await self.send({"type": "pong"})
+
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:  # pragma: no cover
+            print(f"[ws] error: {exc}")
+        finally:
+            metrics_task.cancel()
+            if self.task and not self.task.done():
+                self.task.cancel()
+            clients.discard(self)
+
+
+# ---------------------------------------------------------------------------
+# Timer notifications → all connected HUDs
+# ---------------------------------------------------------------------------
+
+async def _notify_all(title: str, message: str) -> None:
+    for client in list(clients):
+        await client.send({"type": "notification", "title": title, "message": message})
+        await client.send({"type": "log", "level": "ok", "msg": f"{title}: {message}"})
+
+
+tools.set_notifier(_notify_all)
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await Client(ws).run()
+
+
+# ---------------------------------------------------------------------------
+# Speech-to-text (optional fallback for browsers without Web Speech API)
+# ---------------------------------------------------------------------------
+
+_whisper = None
+_whisper_lock = asyncio.Lock()
+
+
+@app.post("/api/stt")
+async def stt(file: UploadFile = File(...)):
+    global _whisper
+    if not config.STT_ENABLED:
+        return JSONResponse({"error": "server STT disabled"}, status_code=503)
+    data = await file.read()
+    if not data:
+        return JSONResponse({"error": "empty upload"}, status_code=400)
+
+    suffix = Path(file.filename or "audio.webm").suffix or ".webm"
+    tmp = Path("/tmp/opencode") / f"jarvis-stt-{uuid.uuid4().hex[:8]}{suffix}"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_bytes(data)
+
+    try:
+        async with _whisper_lock:
+            if _whisper is None:
+                try:
+                    from faster_whisper import WhisperModel  # type: ignore
+                except ImportError:
+                    return JSONResponse(
+                        {"error": "faster-whisper not installed (pip install faster-whisper)"},
+                        status_code=503,
+                    )
+                _whisper = await asyncio.to_thread(
+                    WhisperModel, config.STT_MODEL, device="cpu", compute_type="int8"
+                )
+            segments, _info = await asyncio.to_thread(_whisper.transcribe, str(tmp), language="en")
+            text = " ".join(s.text.strip() for s in segments).strip()
+        return {"text": text}
+    except Exception as exc:
+        return JSONResponse({"error": f"transcription failed: {exc}"}, status_code=500)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Static HUD
+# ---------------------------------------------------------------------------
+
+@app.get("/")
+async def index():
+    return FileResponse(APP_DIR / "index.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/health")
+async def health():
+    return {**config.public_config(), "ok": True}
+
+
+app.mount("/", StaticFiles(directory=APP_DIR, html=True), name="static")
