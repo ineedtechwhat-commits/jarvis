@@ -710,6 +710,14 @@ Known facts about the user:
                     (ln.split()[0] if ln.split() else "?") for ln in lines[:8])[:200]
             if action == "capture":
                 return first.splitlines()[0][:220]
+            if action == "ports":
+                keep = [ln.strip() for ln in lines if not re.search(
+                    r"^Starting Nmap|^Nmap done|https?://|^service unrecognized", ln.strip())]
+                if keep:
+                    return " · ".join(
+                        k.replace("Nmap scan report for", "").strip()[:64]
+                        for k in keep[:3])[:220]
+                return first
             return first
         if name in {"press_keys", "mouse", "workspace", "close_window",
                     "focus_window", "network", "bluetooth", "power"}:
