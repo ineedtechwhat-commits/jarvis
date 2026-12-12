@@ -55,6 +55,20 @@ def recent_messages(session: str, limit: int) -> list[dict[str, str]]:
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
+def list_messages(session: str, limit: int = 200) -> list[dict[str, Any]]:
+    """Full transcript for the UI (oldest → newest)."""
+    with _lock:
+        rows = _conn.execute(
+            "SELECT role, content, ts FROM messages WHERE session=? "
+            "ORDER BY id DESC LIMIT ?",
+            (session, max(1, min(limit, 500))),
+        ).fetchall()
+    return [
+        {"role": r["role"], "content": r["content"], "ts": r["ts"]}
+        for r in reversed(rows)
+    ]
+
+
 def clear_session(session: str) -> None:
     with _lock:
         _conn.execute("DELETE FROM messages WHERE session=?", (session,))

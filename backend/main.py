@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -97,9 +98,9 @@ def _gather_metrics() -> dict:
 # ---------------------------------------------------------------------------
 
 class Client:
-    def __init__(self, ws: WebSocket) -> None:
+    def __init__(self, ws: WebSocket, session: str | None = None) -> None:
         self.ws = ws
-        self.session = f"session-{uuid.uuid4().hex[:8]}"
+        self.session = session or f"session-{uuid.uuid4().hex[:8]}"
         self.pending: dict[str, asyncio.Future] = {}
         self.task: asyncio.Task | None = None
 
@@ -206,8 +207,9 @@ tools.set_notifier(_notify_all)
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket) -> None:
-    await Client(ws).run()
+async def websocket_endpoint(ws: WebSocket, session: str = "") -> None:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", session)[:64] or None
+    await Client(ws, clean).run()
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +268,63 @@ async def index():
 @app.get("/api/health")
 async def health():
     return {**config.public_config(), "ok": True}
+
+
+# ---------------------------------------------------------------------------
+# UI data endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/history")
+async def history(session: str = "", limit: int = 200):
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", session)[:64]
+    if not clean:
+        return {"session": "", "messages": []}
+    return {"session": clean, "messages": memory.list_messages(clean, limit)}
+
+
+@app.get("/api/tools")
+async def tool_list():
+    items = []
+    for spec in tools.TOOL_SPECS:
+        fn = spec.get("function", {})
+        items.append({"name": fn.get("name", ""), "description": fn.get("description", "")})
+    return {"tools": [i for i in items if i["name"]]}
+
+
+@app.get("/api/facts")
+async def facts(limit: int = 100):
+    return {"facts": memory.list_facts(limit)}
+
+
+@app.delete("/api/facts/{key}")
+async def fact_delete(key: str):
+    return {"deleted": memory.delete_fact(key)}
+
+
+UPLOAD_DIR = Path.home() / "Downloads" / "JARVIS"
+MAX_UPLOAD = 100 * 1024 * 1024
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...)):
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r"[^\w.\- ()\[\]]", "_", Path(file.filename or "file").name)[:120]
+    dest = UPLOAD_DIR / name
+    stem, suffix = dest.stem, dest.suffix
+    n = 1
+    while dest.exists():
+        dest = UPLOAD_DIR / f"{stem}-{n}{suffix}"
+        n += 1
+    size = 0
+    with dest.open("wb") as fh:
+        while chunk := await file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_UPLOAD:
+                fh.close()
+                dest.unlink(missing_ok=True)
+                return JSONResponse({"error": "file too large (max 100 MB)"}, status_code=413)
+            fh.write(chunk)
+    return {"name": dest.name, "path": str(dest), "size": size}
 
 
 app.mount("/", StaticFiles(directory=APP_DIR, html=True), name="static")

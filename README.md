@@ -1,30 +1,30 @@
-# JARVIS — real AI operator on the OMEGA X HUD
+# JARVIS — a real AI operator for Linux
 
-A working personal AI operator for Linux. The cinematic **JARVIS OMEGA X** interface
-(from [`jigar62784-eng/jarvis`](https://github.com/jigar62784-eng/jarvis)) is kept as the
-face; everything behind it is real now:
+A working personal AI operator with a single holographic core, a conversation dock,
+and a command palette. It is not a demo: every number, reply and action comes from
+the machine it runs on.
 
 - real LLM conversation with **tool calling**
 - real system telemetry (CPU, RAM, disk, temps, battery, network, processes)
 - real system control (apps, windows, volume, brightness, media, files, shell)
 - real voice input (browser speech recognition, Whisper fallback)
 - real voice output (browser TTS, JARVIS-style voice selection)
-- real logs, real notifications, real timers
+- real logs, notifications and timers
 - persistent memory (conversation history + long-term facts in SQLite)
 
 ```
-┌──────────────────────────────┐
-│  OMEGA X HUD  (app/)         │  canvas + Three.js visuals
-│  voice · telemetry · logs    │
-└───────────────┬──────────────┘
+┌────────────────────────────────┐
+│  holographic UI  (app/)        │  WebGL orb · chat · palette · panels
+│  voice · telemetry · logs      │
+└───────────────┬────────────────┘
                 │ WebSocket /ws  (streaming tokens, tool events, metrics)
-┌───────────────▼──────────────┐
-│  FastAPI backend (backend/)  │
-│  ├─ llm.py     agent loop    │
-│  ├─ tools.py   32 real tools │
-│  ├─ memory.py  SQLite        │
-│  └─ main.py    WS + metrics  │
-└───────────────┬──────────────┘
+┌───────────────▼────────────────┐
+│  FastAPI backend (backend/)    │
+│  ├─ llm.py     agent loop      │
+│  ├─ tools.py   33 real tools   │
+│  ├─ memory.py  SQLite          │
+│  └─ main.py    WS + metrics    │
+└───────────────┬────────────────┘
                 │
         OS: Hyprland / PipeWire / filesystem / web
 ```
@@ -38,8 +38,8 @@ cd ~/Projects/jarvis
 ./run.sh                      # first run creates .venv and .env
 ```
 
-Open **http://127.0.0.1:8000** in Brave/Chrome. Wait for the boot sequence (~6 s),
-or add `?fast` to the URL to skip most of it while developing.
+Open **http://127.0.0.1:8000** in Brave/Chrome. The interface is ready immediately —
+no boot sequence, no canned telemetry.
 
 Without an API key JARVIS still works in **local core mode**: time, system status,
 open apps/URLs, volume, media, screenshots, weather, web search, timers, lock screen.
@@ -94,13 +94,18 @@ journalctl --user -u jarvis -f
 
 | Action | How |
 | --- | --- |
-| Talk | Click the 🎤 button or press **Space**, speak, pause |
-| Type | Type in the input, press **Enter** |
-| Stop talking / stop listening | Click 🎤 again |
-| Mute/unmute JARVIS's voice | **V** |
-| Assembly Protocol overlay | **A** |
-| Clear conversation memory | **Ctrl+Shift+K** |
-| Manual AI-state preview | keys **1–9** |
+| Talk | Hold **Space** (push-to-talk), or click the mic and click again to stop |
+| Type | Type, press **Enter** (**Shift+Enter** for a new line) |
+| Command palette | **Ctrl+K** — every action, panel and tool in one search |
+| Mute/unmute JARVIS's voice | **V** or the speaker button |
+| Stop JARVIS talking | Click the mic, or **Esc** |
+| Clear conversation memory | **Ctrl+Shift+K** or `/clear` |
+| Panels | Right rail: telemetry, tools, memory, log, settings |
+| Drop a file | Drag it anywhere — it lands in `~/Downloads/JARVIS` with its path inserted |
+
+Slash commands: `/help`, `/stats`, `/tools`, `/memory`, `/logs`, `/settings`,
+`/clear`, `/new`, `/mute`, `/stop`, `/theme teal|amber|violet|green|mono`,
+`/session`, `/model`.
 
 Voice input uses the browser's Web Speech API first. If that's unavailable
 (Brave without Google speech, no network to the recognizer), it automatically
@@ -128,7 +133,7 @@ The first transcription downloads the `base.en` model (~75 MB).
 
 ### Safety
 
-Destructive actions require explicit approval in a HUD modal:
+Destructive actions require explicit approval in an authorization modal:
 `delete_file`, `kill_process`, destructive shell patterns (`rm -rf`, `mkfs`,
 `dd of=/dev/...`), and writes outside `$HOME`. Set `JARVIS_CONFIRM_RISKY=false`
 in `.env` only if you know what you're doing.
@@ -146,8 +151,9 @@ jarvis/
 ├── run.sh                 start script (venv bootstrap)
 ├── .env.example           config template
 ├── app/
-│   ├── index.html         OMEGA X HUD (patched: simulation disabled)
-│   └── jarvis.js          the link: WS client, voice in/out, real telemetry
+│   ├── index.html         the interface: orb stage, chat dock, rail, palette
+│   ├── app.css            themes, layout, panels
+│   └── app.js             WebGL orb, WS client, voice in/out, panels, palette
 ├── backend/
 │   ├── main.py            FastAPI, WebSocket, metrics, STT endpoint
 │   ├── llm.py             agent loop + offline intent router
@@ -158,21 +164,22 @@ jarvis/
 └── data/jarvis.db         created on first run
 ```
 
+The interface has no build step and no frontend dependencies. The orb is hand-written
+WebGL with a 2D fallback; fonts are loaded from a CDN with a system fallback.
+
 ## Customizing
 
 - **Name / address** — `JARVIS_NAME`, `JARVIS_USER_NAME` in `.env`.
 - **Personality** — edit the system prompt in `backend/llm.py`.
-- **Voice** — `pickVoice()` in `app/jarvis.js` lists preferred voices; rate/pitch too.
-- **Look** — CSS tokens at the top of `app/index.html` (`--c1`…`--c7`).
+- **Voice** — `pickVoice()` in `app/app.js` lists preferred voices; rate/pitch are in settings.
+- **Look** — accent themes in `app/app.css` (`[data-accent]`) and the orb in `app/app.js`.
 - **New tool** — add a handler in `backend/tools.py`, register it in `TOOLS`, add a
   schema to `TOOL_SPECS`. That's it; the agent can use it immediately.
 
 ## Notes / limits
 
-- The HUD's quantum grid, agent roster and mission cards are decorative panels from
-  the original demo; the telemetry, logs, processes, ticker and conversation are real.
 - `brightnessctl` needs your user in the `video` group on some distros.
 - Hyprland-specific tools degrade gracefully (window listing falls back to `wmctrl`).
-- Three.js and the fonts still load from CDNs, so the HUD needs network on first paint.
+- The UI needs network only for the Google Fonts; everything else is local.
 - This is a personal operator, not a hardened service: bind it to `127.0.0.1` unless you
   add auth and TLS (`JARVIS_HOST`), because anyone who can reach the port can run tools.
