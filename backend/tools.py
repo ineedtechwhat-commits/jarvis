@@ -8,10 +8,12 @@ goes back to the model as the tool result.
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -113,6 +115,15 @@ def _has(binary: str) -> bool:
     return shutil.which(binary) is not None
 
 
+def _session_env() -> dict[str, str]:
+    """Environment for driving the user's graphical session."""
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    env.setdefault("XDG_CURRENT_DESKTOP", "Hyprland")
+    return env
+
+
 # ---------------------------------------------------------------------------
 # Applications / windows
 # ---------------------------------------------------------------------------
@@ -197,16 +208,21 @@ async def tool_open_app(args: dict) -> str:
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0")
     env.setdefault("WAYLAND_DISPLAY", "wayland-1")
-    # gtk-launch knows how to handle desktop-file activation on Wayland.
-    if _has("gtk-launch"):
-        res = await _run(["gtk-launch", entry["id"]], timeout=10, env=env)
-        if res["ok"] or not res["err"]:
-            return f"launched {entry['name']} ({entry['id']})"
+    # Launch fully detached so we never block on the app's lifetime: start_new_session
+    # + stdin devnull means JARVIS returns in ~10ms while the app opens in parallel.
     exec_cmd = re.sub(r"\s%[fFuUdDnNickvm]", "", entry["exec"]).strip() or entry["id"]
-    res = await _run(["setsid", "sh", "-c", exec_cmd], timeout=10, env=env)
-    if res["ok"] or not res["err"]:
+    try:
+        asyncio.create_subprocess_exec(
+            "setsid", "sh", "-c", exec_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
         return f"launched {entry['name']}"
-    return _fmt_run(res)
+    except Exception as exc:
+        return f"error: could not launch {entry['name']}: {exc}"
 
 
 def _hyprctl_clients() -> list[dict[str, Any]]:
@@ -246,34 +262,421 @@ def _match_client(clients: list[dict], match: str) -> dict | None:
     return None
 
 
+def _lua_str(s: str) -> str:
+    """Escape a string for use inside a hyprctl Lua dispatcher expression."""
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+
+
 async def tool_focus_window(args: dict) -> str:
     match = (args.get("match") or "").strip()
+    if not match:
+        return "the active window is already focused"
     clients = await asyncio.to_thread(_hyprctl_clients)
     c = _match_client(clients, match)
     if not c:
         return f"error: no window matching '{match}'"
-    res = await _run(["hyprctl", "dispatch", "focuswindow", f"address:{c['address']}"], timeout=5)
-    return _fmt_run(res)
+    sel = (c.get("initialClass") or c.get("class") or "").strip()
+    if not sel:
+        return f"error: cannot identify the window class for '{match}'"
+    expr = f"hl.dsp.focus({{window=hl.get_window({_lua_str(sel)})}})"
+    res = await _run(["hyprctl", "dispatch", expr], timeout=5)
+    return f"focused {sel}." if res["ok"] else _fmt_run(res)
 
 
 async def tool_close_window(args: dict) -> str:
     match = (args.get("match") or "").strip()
+    if not match:
+        res = await _run(["hyprctl", "dispatch", "hl.dsp.window.close()"], timeout=5)
+        return "closed the active window." if res["ok"] else _fmt_run(res)
     clients = await asyncio.to_thread(_hyprctl_clients)
     c = _match_client(clients, match)
     if not c:
         return f"error: no window matching '{match}'"
-    res = await _run(["hyprctl", "dispatch", "closewindow", f"address:{c['address']}"], timeout=5)
-    return _fmt_run(res)
+    sel = (c.get("initialClass") or c.get("class") or "").strip()
+    if not sel:
+        return f"error: cannot identify the window class for '{match}'"
+    expr = f"hl.dsp.window.close(hl.get_window({_lua_str(sel)}))"
+    res = await _run(["hyprctl", "dispatch", expr], timeout=5)
+    return f"closed {sel}." if res["ok"] else _fmt_run(res)
 
 
 async def tool_workspace(args: dict) -> str:
     action = (args.get("action") or "switch").strip()
     number = _bounded_int(args.get("number"), 1, 30, 1)
     if action == "move":
-        res = await _run(["hyprctl", "dispatch", "movetoworkspace", str(number)], timeout=5)
+        # move the active window to workspace N (Hyprland 0.57 Lua dispatchers)
+        expr = f"hl.dsp.window.move({{workspace={number}}})"
+    elif action == "next":
+        expr = 'hl.dsp.focus({workspace="e+1"})'
+    elif action == "prev":
+        expr = 'hl.dsp.focus({workspace="e-1"})'
     else:
-        res = await _run(["hyprctl", "dispatch", "workspace", str(number)], timeout=5)
-    return _fmt_run(res)
+        expr = f'hl.dsp.focus({{workspace="{number}"}})'
+    res = await _run(["hyprctl", "dispatch", expr], timeout=5)
+    if not res["ok"]:
+        return _fmt_run(res)
+    if action == "move":
+        return f"moved the active window to workspace {number}."
+    if action == "next":
+        return "switched to the next workspace."
+    if action == "prev":
+        return "switched to the previous workspace."
+    return f"switched to workspace {number}."
+
+
+# ---------------------------------------------------------------------------
+# Keyboard / mouse input (Wayland)
+# ---------------------------------------------------------------------------
+
+def _wtype_env_hint() -> str:
+    return "error: 'wtype' is not installed — run: sudo pacman -S wtype"
+
+
+async def tool_type_text(args: dict) -> str:
+    text = str(args.get("text") or "")
+    if not text:
+        return "error: text is required"
+    if not _has("wtype"):
+        return _wtype_env_hint()
+    res = await _run(["wtype", text], timeout=8, env=_session_env())
+    return "typed." if res["ok"] else _fmt_run(res)
+
+
+_WTYPE_KEYS = {
+    "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
+    "tab": "Tab", "space": "space", "spacebar": "space",
+    "backspace": "BackSpace", "delete": "Delete", "del": "Delete",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "home": "Home", "end": "End", "pageup": "Prior", "pagedown": "Next",
+    "ctrl": "ctrl", "control": "ctrl", "shift": "shift", "alt": "alt",
+    "super": "logo", "logo": "logo", "win": "logo", "cmd": "logo", "meta": "logo",
+}
+
+
+async def tool_press_keys(args: dict) -> str:
+    raw = [str(k).lower().strip() for k in (args.get("keys") or []) if str(k).strip()]
+    if not raw:
+        return "error: keys list is required (e.g. ['ctrl','c'])"
+    if not _has("wtype"):
+        return _wtype_env_hint()
+    # treat every recognised modifier as a held modifier; the rest go to the tap
+    mod_names = {"ctrl", "control", "shift", "alt", "super", "logo", "win", "cmd", "meta", "altgr"}
+    mods = [_WTYPE_KEYS.get(k, k) for k in raw[:-1]]
+    key = _WTYPE_KEYS.get(raw[-1], raw[-1].capitalize() if len(raw[-1]) > 1 else raw[-1])
+    cmd = ["wtype"]
+    for mk in mods:
+        cmd += ["-M", mk]
+    cmd += ["-P", key, "-p", key]
+    for mk in reversed(mods):
+        cmd += ["-m", mk]
+    res = await _run(cmd, timeout=8, env=_session_env())
+    return f"pressed {'+'.join(raw)}." if res["ok"] else _fmt_run(res)
+
+
+async def tool_mouse(args: dict) -> str:
+    action = (args.get("action") or "click").strip()
+    env = _session_env()
+    if action == "move":
+        x = _bounded_int(args.get("x"), 0, 20000, 0)
+        y = _bounded_int(args.get("y"), 0, 20000, 0)
+        if _has("hyprctl"):
+            res = await _run(["hyprctl", "dispatch", f"hl.dsp.cursor.move({{x={x}, y={y}}})"],
+                             timeout=5, env=env)
+            return f"moved the cursor to {x},{y}." if res["ok"] else _fmt_run(res)
+        return "error: no pointer-move backend available (install Hyprland tools)"
+    if not _has("ydotool"):
+        return ("error: 'ydotool' is not installed — run: "
+                "sudo pacman -S ydotool && sudo systemctl enable --now ydotool")
+    if action == "click":
+        button = (args.get("button") or "left").lower()
+        code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(button, "0xC0")
+        res = await _run(["ydotool", "click", code], timeout=6, env=env)
+    elif action == "scroll":
+        direction = (args.get("direction") or "down").lower()
+        res = await _run(["ydotool", "click", "0x80" if direction.startswith("up") else "0x81"],
+                         timeout=6, env=env)
+    else:
+        return f"error: unknown mouse action '{action}'"
+    return "done." if res["ok"] else _fmt_run(res)
+
+
+# ---------------------------------------------------------------------------
+# Network / Bluetooth
+# ---------------------------------------------------------------------------
+
+async def tool_network(args: dict) -> str:
+    action = (args.get("action") or "status").strip().lower()
+    if not _has("nmcli"):
+        return "error: NetworkManager (nmcli) not found on this system"
+    if action == "on":
+        res = await _run(["nmcli", "radio", "wifi", "on"], timeout=10)
+        return "wifi enabled." if res["ok"] else _fmt_run(res)
+    if action == "off":
+        res = await _run(["nmcli", "radio", "wifi", "off"], timeout=10)
+        return "wifi disabled." if res["ok"] else _fmt_run(res)
+    if action == "list":
+        res = await _run(["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "dev", "wifi", "list"], timeout=15)
+        return _fmt_run(res) if res["out"].strip() else "no networks found"
+    if action == "connect":
+        ssid = (args.get("ssid") or "").strip()
+        password = (args.get("password") or "").strip()
+        if not ssid:
+            return "error: ssid is required"
+        cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+        if password:
+            cmd += ["password", password]
+        res = await _run(cmd, timeout=40)
+        return f"connected to {ssid}." if res["ok"] else _fmt_run(res)
+    # status
+    res = await _run(
+        ["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"], timeout=10)
+    lines = [ln for ln in res["out"].splitlines()
+             if ln.strip() and "loopback" not in ln and "docker" not in ln and "bridge" not in ln]
+    return "\n".join(lines) or "network is down"
+
+
+async def tool_bluetooth(args: dict) -> str:
+    action = (args.get("action") or "list").strip().lower()
+    target = (args.get("target") or "").strip()
+    if not _has("bluetoothctl"):
+        return "error: bluetoothctl not found on this system"
+    if action == "on":
+        res = await _run(["bluetoothctl", "power", "on"], timeout=10)
+        return "bluetooth on." if res["ok"] else _fmt_run(res)
+    if action == "off":
+        res = await _run(["bluetoothctl", "power", "off"], timeout=10)
+        return "bluetooth off." if res["ok"] else _fmt_run(res)
+    if action in {"connect", "disconnect"}:
+        if not target:
+            return f"error: target device (MAC or name) required to {action}"
+        # resolve name -> MAC if it isn't already a MAC
+        mac = target if re.fullmatch(r"[0-9A-Fa-f:]{17}", target) else None
+        if not mac:
+            res = await _run(["bluetoothctl", "devices"], timeout=10)
+            for ln in res["out"].splitlines():
+                parts = ln.split(None, 3)
+                if len(parts) >= 3 and target.lower() in parts[-1].lower():
+                    mac = parts[1]
+                    break
+        if not mac:
+            return f"error: no known bluetooth device matches '{target}'"
+        res = await _run(["bluetoothctl", action, mac], timeout=20)
+        return f"{action}ed {target}." if res["ok"] else _fmt_run(res)
+    # list
+    res = await _run(["bluetoothctl", "devices"], timeout=10)
+    return res["out"].strip() or "no paired bluetooth devices"
+
+
+# ---------------------------------------------------------------------------
+# Network security ops (nmap / aircrack-ng / arp-scan) — Kali-style toolset.
+# Only point these at networks you own or are authorized to test; aggressive
+# actions are gated behind user confirmation via is_risky().
+# ---------------------------------------------------------------------------
+
+def _root_hint(res: dict[str, Any] | None = None) -> str | None:
+    """Return the one-line sudoers fix if a command failed for lack of root."""
+    if res is not None:
+        blob = f"{res.get('err', '')} {res.get('out', '')}"
+        if "password" not in blob and "no tty" not in blob:
+            return None
+    return ("error: that needs root. One-time fix — run this in a terminal:\n"
+            f"  echo '{USER_NAME} ALL=(root) NOPASSWD: /usr/bin/airmon-ng, /usr/bin/airodump-ng, "
+            "/usr/bin/aireplay-ng, /usr/bin/arp-scan' | sudo tee /etc/sudoers.d/jarvis-netsec")
+
+
+def _local_cidr() -> str:
+    """Best-effort /24 for the primary interface (skips lo/docker/bridges)."""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[2] != "inet":
+                continue
+            iface = parts[1]
+            if iface.startswith(("docker", "br-", "veth", "virbr", "wg", "tailscale", "lo")):
+                continue
+            cidr = parts[3]
+            m = re.match(r"(\d+\.\d+\.\d+)\.\d+/\d+$", cidr)
+            if m:
+                return f"{m.group(1)}.0/24"
+    except Exception:
+        pass
+    return "192.168.1.0/24"
+
+
+def _wifi_iface() -> str:
+    try:
+        out = subprocess.run(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            dev, _, typ = line.partition(":")
+            if typ == "wifi" and dev and not dev.startswith("/"):
+                return dev
+    except Exception:
+        pass
+    return "wlan0"
+
+
+def _monitor_iface() -> str:
+    """Find an interface already in monitor mode via iw."""
+    try:
+        out = subprocess.run(["iw", "dev"], capture_output=True, text=True, timeout=5).stdout
+        cur = ""
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("Interface "):
+                cur = line.split(None, 1)[1]
+            elif line.startswith("type ") and cur:
+                if line.split(None, 1)[1] == "monitor":
+                    return cur
+                cur = ""
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_airodump_csv(path: Path) -> list[dict[str, str]]:
+    """Parse the AP section of an airodump-ng CSV."""
+    aps: list[dict[str, str]] = []
+    try:
+        with open(path, newline="", errors="replace") as fh:
+            rows = list(csv.reader(fh))
+        for row in rows[1:]:
+            if len(row) > 13 and re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", row[0].strip()):
+                aps.append({
+                    "bssid": row[0].strip(),
+                    "ch": row[3].strip(),
+                    "privacy": row[5].strip(),
+                    "pwr": row[8].strip(),
+                    "essid": row[13].strip(),
+                })
+            elif aps and not row[0].strip():  # station section begins after a blank BSSID
+                break
+    except Exception:
+        pass
+    return aps
+
+
+async def tool_netsec(args: dict) -> str:
+    action = (args.get("action") or "scan").strip().lower()
+    target = (args.get("target") or "").strip()
+    count = _bounded_int(args.get("count"), 1, 250, 5)
+
+    # -- discovery (safe, no confirmation) ---------------------------------
+    if action in ("scan", "devices"):
+        tgt = target or _local_cidr()
+        if _has("nmap"):
+            res = await _run(["nmap", "-sn", tgt], timeout=90)
+        elif _has("arp-scan"):
+            res = await _run(["sudo", "-n", "arp-scan", "--localnet"], timeout=60)
+        else:
+            res = await _run(["ip", "neigh", "show"], timeout=10)
+        if not res["ok"]:
+            return _root_hint(res) or _fmt_run(res)
+        lines = [ln.strip() for ln in res["out"].splitlines() if ln.strip()]
+        if action == "devices":
+            dev_lines: list[str] = []
+            host = ""
+            for ln in lines:
+                if "Nmap scan report" in ln:
+                    host = ln.replace("Nmap scan report for", "").strip()
+                    dev_lines.append(host)
+                elif re.match(r"^MAC Address:", ln) and dev_lines:
+                    rest = ln.split("Address:", 1)[1].strip()
+                    mac = rest.split()[0] if rest.split() else ""
+                    vendor = rest.split("(", 1)[1].rstrip(")") if "(" in rest else ""
+                    dev_lines[-1] = f"{host}  ({mac}" + (f", {vendor})" if vendor else ")")
+            return _truncate("\n".join(dev_lines)) or "no devices seen"
+        hosts = len([ln for ln in lines
+                     if "Nmap scan report" in ln or re.match(r"^\d+\.\d+\.\d+\.\d+\s", ln)])
+        return f"{hosts} host(s) up on {tgt}:\n" + _truncate("\n".join(lines))
+
+    if action == "ports":
+        if not target:
+            return "error: target host or CIDR is required (e.g. 192.168.1.1)"
+        if not _has("nmap"):
+            return "error: nmap is not installed — run: sudo pacman -S nmap"
+        res = await _run(["nmap", "-Pn", "-T4", "--top-ports", "100", target], timeout=240)
+        return _fmt_run(res)
+
+    # -- wifi attack chain (confirmation-gated) -----------------------------
+    if action in ("monitor_on", "monitor_off"):
+        if not _has("airmon-ng"):
+            return "error: aircrack-ng is not installed — run: sudo pacman -S aircrack-ng"
+        iface = target or _wifi_iface()
+        sub = "start" if action == "monitor_on" else "stop"
+        res = await _run(["sudo", "-n", "airmon-ng", sub, iface], timeout=60)
+        if not res["ok"]:
+            return _root_hint(res) or _fmt_run(res)
+        if action == "monitor_on":
+            mon = _monitor_iface()
+            return (f"monitor mode enabled on {mon or iface}. "
+                    "Your wifi connection drops while it is in monitor mode.")
+        return "monitor mode disabled — say 'connect to <network>' to get back online."
+
+    if action == "capture":
+        if not _has("airodump-ng"):
+            return "error: aircrack-ng is not installed — run: sudo pacman -S aircrack-ng"
+        iface = target or _monitor_iface()
+        if not iface:
+            return "error: no monitor-mode interface yet — say 'enable monitor mode' first."
+        capdir = Path.home() / "jarvis-captures"
+        capdir.mkdir(parents=True, exist_ok=True)
+        prefix = str(capdir / f"airodump_{datetime.now():%Y%m%d_%H%M%S}")
+        res = await _run(["sudo", "-n", "timeout", "20", "airodump-ng", "-w", prefix, iface],
+                         timeout=35)
+        hint = _root_hint(res)
+        if hint:
+            return hint
+        csv_path = Path(prefix + "-01.csv")
+        if not csv_path.exists():
+            return _fmt_run(res) if not res["ok"] else "capture finished but produced no CSV."
+        aps = _parse_airodump_csv(csv_path)
+        if not aps:
+            return "capture finished — no access points seen."
+        rows = [f"{a['essid'] or '(hidden)':24} {a['bssid']}  ch{a['ch'] or '?':>3}  "
+                f"{a['pwr'] or '?':>4}dBm  {a['privacy']}" for a in aps]
+        return f"{len(aps)} access point(s) seen (capture in ~/jarvis-captures):\n" + "\n".join(rows[:20])
+
+    if action == "deauth":
+        if not _has("aireplay-ng"):
+            return "error: aircrack-ng is not installed — run: sudo pacman -S aircrack-ng"
+        bssid = target
+        iface = (args.get("iface") or "").strip() or _monitor_iface()
+        client = (args.get("client") or "").strip()
+        if not bssid:
+            return "error: deauth needs a target BSSID (from 'scan for access points')."
+        if not iface:
+            return "error: no monitor-mode interface — say 'enable monitor mode' first."
+        cmd = ["sudo", "-n", "aireplay-ng", "--deauth", str(count), "-a", bssid]
+        if client:
+            cmd += ["-c", client]
+        cmd.append(iface)
+        res = await _run(cmd, timeout=40)
+        if not res["ok"]:
+            return _root_hint(res) or _fmt_run(res)
+        sent_to = f" to {bssid}" + (f" client {client}" if client else "")
+        return (f"sent {count} deauth frame(s){sent_to}. "
+                "Note: only do this on networks you own or are authorized to test.")
+
+    if action == "crack":
+        if not _has("aircrack-ng"):
+            return "error: aircrack-ng is not installed — run: sudo pacman -S aircrack-ng"
+        if not target:
+            return "error: capture file path required (e.g. ~/jarvis-captures/airodump_...-01.cap)"
+        cap = _expand(target)
+        if not cap.exists():
+            return f"error: {cap} does not exist"
+        wordlist = (args.get("wordlist") or "").strip() or "/usr/share/wordlists/rockyou.txt"
+        wl = _expand(wordlist)
+        if not wl.exists():
+            return (f"error: wordlist {wl} not found. Get one (e.g. rockyou.txt into "
+                    "/usr/share/wordlists/) or tell me the path.")
+        res = await _run(["aircrack-ng", "-w", str(wl), str(cap)], timeout=600)
+        return _fmt_run(res)
+
+    return f"error: unknown netsec action '{action}'"
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +812,7 @@ def _gpu_load() -> float | None:
 
 
 async def tool_system_status(args: dict) -> str:
-    cpu = psutil.cpu_percent(interval=0.25)
+    cpu = psutil.cpu_percent(interval=0.05)
     mem = psutil.virtual_memory()
     swap = psutil.swap_memory()
     disk = psutil.disk_usage("/")
@@ -877,6 +1280,12 @@ TOOLS: dict[str, Callable[[dict], Any]] = {
     "set_timer": tool_set_timer,
     "list_processes": tool_list_processes,
     "kill_process": tool_kill_process,
+    "type_text": tool_type_text,
+    "press_keys": tool_press_keys,
+    "mouse": tool_mouse,
+    "network": tool_network,
+    "bluetooth": tool_bluetooth,
+    "netsec": tool_netsec,
 }
 
 
@@ -886,18 +1295,43 @@ async def tool_open_url(args: dict) -> str:
         return "error: url is required"
     if not re.match(r"^(https?://|mailto:)", url):
         url = "https://" + url
-    res = await _run(["setsid", "xdg-open", url], timeout=5)
-    if res["ok"] or not res["err"]:
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    # Fire-and-forget: never block on the browser's startup (~10ms return).
+    try:
+        asyncio.create_subprocess_exec(
+            "setsid", "sh", "-c", f"exec xdg-open {shlex.quote(url)}",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
         return f"opened {url}"
-    return _fmt_run(res)
+    except Exception as exc:
+        return f"error: could not open {url}: {exc}"
 
 
 async def tool_open_path(args: dict) -> str:
     path = _expand(args.get("path") or "~")
     if not path.exists():
         return f"error: {path} does not exist"
-    res = await _run(["setsid", "xdg-open", str(path)], timeout=5)
-    return f"opened {path}" if (res["ok"] or not res["err"]) else _fmt_run(res)
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    try:
+        asyncio.create_subprocess_exec(
+            "setsid", "sh", "-c", f"exec xdg-open {shlex.quote(str(path))}",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        return f"opened {path}"
+    except Exception as exc:
+        return f"error: could not open {path}: {exc}"
 
 
 TOOLS["open_url"] = tool_open_url
@@ -987,6 +1421,41 @@ TOOL_SPECS: list[dict] = [
        {"sort": {"type": "string", "enum": ["cpu", "memory"]}}),
     _p("kill_process", "Terminate a process by PID. Requires confirmation.",
        {"pid": {"type": "integer"}}, ["pid"]),
+    _p("type_text", "Type text into the focused window as if typed on the keyboard.",
+       {"text": {"type": "string"}}, ["text"]),
+    _p("press_keys", "Press a key combination, e.g. ['ctrl','c'] or ['return'].",
+       {"keys": {"type": "array", "items": {"type": "string"},
+                 "description": "Modifier keys first, then the key to tap."}}, ["keys"]),
+    _p("mouse", "Move the cursor, click, or scroll the mouse wheel.",
+       {"action": {"type": "string", "enum": ["move", "click", "scroll"]},
+        "x": {"type": "integer"}, "y": {"type": "integer"},
+        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+        "direction": {"type": "string", "enum": ["up", "down"]}}, ["action"]),
+    _p("network", "Control Wi-Fi via NetworkManager: status, on, off, list networks, connect.",
+       {"action": {"type": "string", "enum": ["status", "on", "off", "list", "connect"]},
+        "ssid": {"type": "string"}, "password": {"type": "string"}}, ["action"]),
+    _p("bluetooth", "Control Bluetooth: on, off, list devices, connect, disconnect.",
+       {"action": {"type": "string", "enum": ["on", "off", "list", "connect", "disconnect"]},
+        "target": {"type": "string", "description": "Device MAC or name for connect/disconnect."}}, ["action"]),
+    _p("netsec", "Network security operations for networks the user owns or is authorized to "
+       "test. scan: host sweep of a CIDR; devices: list devices on the LAN; ports: top-100 "
+       "port+service scan of a host; monitor_on/monitor_off: airmon-ng monitor mode; capture: "
+       "20s airodump-ng access-point survey; deauth: send deauth frames to a BSSID; crack: "
+       "aircrack-ng a captured handshake with a wordlist. deauth/crack/capture/monitor require "
+       "user confirmation.",
+       {"action": {"type": "string",
+                   "enum": ["scan", "devices", "ports", "monitor_on", "monitor_off",
+                            "capture", "deauth", "crack"]},
+        "target": {"type": "string",
+                   "description": "Host/CIDR for scan+ports, BSSID for deauth, interface for "
+                                  "monitor actions, capture file path for crack."},
+        "count": {"type": "integer", "description": "Deauth frames to send (default 5)."},
+        "client": {"type": "string", "description": "Client MAC to deauth (optional)."},
+        "iface": {"type": "string", "description": "Monitor interface override."},
+        "wordlist": {"type": "string", "description": "Wordlist path for crack."}},
+       ["action"]),
+    _p("power", "Power actions on this machine. shutdown/reboot/logout require confirmation.",
+       {"action": {"type": "string", "enum": ["suspend", "shutdown", "reboot", "logout"]}}, ["action"]),
 ]
 
 
@@ -1005,6 +1474,13 @@ _DANGEROUS_PATTERNS = [
 def is_risky(tool: str, args: dict) -> tuple[bool, str]:
     if tool in {"delete_file", "kill_process"}:
         return True, f"{tool} permanently affects the system"
+    if tool == "power" and (args.get("action") or "") in {"shutdown", "reboot", "logout"}:
+        return True, f"{args.get('action')} ends your session"
+    if tool == "netsec":
+        action = (args.get("action") or "").lower()
+        if action in {"deauth", "crack", "capture", "monitor_on", "monitor_off"}:
+            return True, (f"netsec/{action} disrupts wifi or works with captured "
+                          "traffic — confirm it targets a network you own")
     if tool == "run_shell":
         command = (args.get("command") or "").lower()
         for pat in _DANGEROUS_PATTERNS:
@@ -1019,6 +1495,26 @@ def is_risky(tool: str, args: dict) -> tuple[bool, str]:
         if not dst.startswith(str(HOME)):
             return True, "moving outside the home directory"
     return False, ""
+
+
+async def tool_power(args: dict) -> str:
+    action = (args.get("action") or "").strip().lower()
+    if action == "suspend":
+        _ = await _run(["systemctl", "suspend"], timeout=5)
+        return "suspending."
+    if action == "shutdown":
+        res = await _run(["systemctl", "poweroff"], timeout=5)
+        return "shutting down." if res["ok"] else _fmt_run(res)
+    if action == "reboot":
+        res = await _run(["systemctl", "reboot"], timeout=5)
+        return "rebooting." if res["ok"] else _fmt_run(res)
+    if action == "logout":
+        res = await _run(["hyprctl", "dispatch", "hl.dsp.exit()"], timeout=5, env=_session_env())
+        return "logging out." if res["ok"] else _fmt_run(res)
+    return "error: unknown power action"
+
+
+TOOLS["power"] = tool_power
 
 
 async def execute(name: str, args: dict) -> str:

@@ -1,8 +1,12 @@
 """The brain: provider-agnostic chat + tool-calling loop.
 
-Works with any OpenAI-compatible /chat/completions endpoint.  When no API
-key is configured JARVIS falls back to a small local intent router so the
-HUD is still usable for system commands (time, apps, volume, shell...).
+Works with any OpenAI-compatible /chat/completions endpoint.
+
+Clear operator commands (open an app, volume, screenshot, system status,
+timers, shell, ...) never wait for a model at all: a local intent router
+matches them and executes the tool immediately.  Only anything the router
+cannot handle is sent to the LLM.  With no API key configured, the router
+is the whole brain and conversational questions get a helpful fallback.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import platform
 import re
 from datetime import datetime
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote_plus
 
 from . import config, memory, tools
 
@@ -78,6 +83,31 @@ Known facts about the user:
     async def respond(self, text: str, session: str, send: SendFn, confirm: ConfirmFn) -> None:
         memory.add_message(session, "user", text)
 
+        # 1. Instant path: clear operator commands bypass the LLM completely.
+        # This gives ~0ms perceived latency for apps, volume, media, screenshots,
+        # status, timers and shell commands instead of waiting on a network turn.
+        # Multiple commands in one breath ("open firefox and take a screenshot")
+        # are chained and executed in order.
+        commands = self._match_commands(text)
+        if commands:
+            parts: list[str] = []
+            for name, args in commands:
+                result = await self._execute_tool(name, args, send, confirm)
+                if name == "open_app" and result.startswith("error: no installed application"):
+                    # Recover gracefully: search the web instead of dead-ending.
+                    query = args.get("name") or ""
+                    search_result = await self._execute_tool(
+                        "web_search", {"query": query}, send, confirm)
+                    parts.append(f"I couldn't find an app called '{query}' on this machine, "
+                                 f"so I searched the web. {self._summarize_result('web_search', {}, search_result)}")
+                    continue
+                parts.append(self._summarize_result(name, args, result))
+            reply = " ".join(p for p in parts if p).strip() or "Done."
+            memory.add_message(session, "assistant", reply)
+            await send({"type": "assistant_final", "text": reply})
+            return
+
+        # 2. Conversational path: needs the language core.
         client = self._get_client()
         if client is None:
             await self._offline_reply(text, session, send, confirm)
@@ -117,20 +147,7 @@ Known facts about the user:
 
             for tc in tool_calls:
                 name, args = tc["name"], tc["args"]
-                risky, reason = tools.is_risky(name, args)
-                approved = True
-                if risky and config.CONFIRM_RISKY:
-                    await send({"type": "state", "state": "WARNING"})
-                    approved = await confirm(name, args, reason)
-                if not approved:
-                    result = "denied by user"
-                    await send({"type": "log", "level": "warn", "msg": f"Denied: {name}"})
-                else:
-                    await send({"type": "tool_call", "name": name, "args": args})
-                    await send({"type": "state", "state": "PROCESSING"})
-                    result = await tools.execute(name, args)
-                    await send({"type": "log", "level": "info", "msg": f"{name} → {result.splitlines()[0][:160]}"})
-                await send({"type": "tool_result", "name": name, "result": result[:1500]})
+                result = await self._execute_tool(name, args, send, confirm)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -228,96 +245,414 @@ Known facts about the user:
 
         return "".join(text_parts), tool_calls
 
-    # -- no-API-key mode ---------------------------------------------------
-    async def _offline_reply(self, text: str, session: str, send: SendFn, confirm: ConfirmFn) -> None:
-        lowered = text.lower().strip()
-        reply: str | None = None
-        tool_name: str | None = None
-        tool_args: dict[str, Any] = {}
+    # -- instant intent router --------------------------------------------
+    # Deterministic matches for clear operator commands. These never touch
+    # the network/LLM: matched text is executed directly so system control
+    # feels instantaneous. Anything unmatched falls through to the language
+    # core.
+
+    _LEAD_FILLERS = re.compile(
+        r"^(?:hey|ok|okay|yo|hi|hello|um+|uh+|hmm+|hm+|er+|ah+|so|please|"
+        r"jarvis|could you|can you|would you|will you|"
+        r"i want you to|i need you to|i want to|i need to|i'd like you to)\s+",
+        re.I)
+    _TAIL_FILLERS = re.compile(
+        r"\s+(?:please|now|for me|thanks|thank you|jarvis|will you)$", re.I)
+
+    @classmethod
+    def _clean(cls, text: str) -> str:
+        """Lowercase, collapse elongations ('hmmm'→'hmm'), strip polite filler."""
+        t = text.lower().strip().rstrip(" .?!")
+        t = re.sub(r"([a-z])\1\1+", r"\1\1", t)          # soooo → soo
+        for _ in range(5):
+            t2 = cls._LEAD_FILLERS.sub("", t)
+            t2 = cls._TAIL_FILLERS.sub("", t2).strip(" .?!")
+            if t2 == t:
+                break
+            t = t2
+        return t.strip(" .?!")
+
+    # connectors that can chain several commands in one breath
+    _SPLIT_RE = re.compile(
+        r"\s+(?:and\s+then|and\s+also|and\s+after\s+that|and\s+afterwards|"
+        r"after\s+that|afterwards|then|and)\s+|,\s+|\s*;\s*", re.I)
+
+    def _match_commands(self, text: str) -> list[tuple[str, dict[str, Any]]]:
+        """Match one or several commands in a single user message.
+
+        Strategy: split on connectors first and chain only when EVERY segment
+        matches a command ("open firefox and take a screenshot"). Otherwise the
+        full phrase is matched as one command, so 'search for cats and dogs'
+        stays a single query.
+        """
+        cleaned = self._clean(text)
+        if not cleaned or len(cleaned) > 190:
+            return []
+        # 'type …' keeps the raw text verbatim: case, punctuation, spelling.
+        if re.match(r"^(?:type|write)\s+", cleaned):
+            tm = re.search(r"\b(?:type|write)\s+(?:out\s+|in\s+)?(.+?)\s*$",
+                           text.strip(), re.I | re.S)
+            if tm and tm.group(1).strip():
+                return [("type_text", {"text": tm.group(1).strip()})]
+        segments = [s.strip() for s in self._SPLIT_RE.split(cleaned) if s.strip()]
+        raw_segments = [s.strip() for s in self._SPLIT_RE.split(text.strip()) if s.strip()]
+        if len(segments) > 1 and len(raw_segments) == len(segments):
+            pairs = [(s, r, self._match_command(s, r)) for s, r in zip(segments, raw_segments)]
+            if all(mc for *_, mc in pairs) and len(pairs) >= 2:
+                return [mc for _, _, mc in pairs]
+        whole = self._match_command(cleaned, text.strip())
+        return [whole] if whole else []
+
+    def _match_command(self, text: str, raw: str | None = None) -> tuple[str, dict[str, Any]] | None:
+        lowered = text.lower().strip().rstrip(" .?!")
+        if not lowered or len(lowered) > 190:
+            return None
+        raw = (raw or text).strip()
 
         def m(pattern: str) -> re.Match | None:
             return re.search(pattern, lowered)
 
-        if m(r"\b(time|what time)\b"):
-            tool_name, tool_args = "get_time", {}
-        elif m(r"\b(date|what day)\b"):
-            tool_name, tool_args = "get_time", {}
-        elif m(r"\b(status|system|diagnostic|how are you|health|cpu|ram|memory|battery)\b"):
-            tool_name, tool_args = "system_status", {}
-        elif m(r"(https?://|www\.)"):
-            url = m(r"(https?://\S+|www\.\S+)").group(1)  # type: ignore[union-attr]
-            tool_name, tool_args = "open_url", {"url": url}
-        elif m(r"\b(?:open|launch|start)\s+(?:the\s+)?(.+)"):
-            app = re.sub(r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?", "", lowered).strip(" .!")
-            tool_name, tool_args = "open_app", {"name": app}
-        elif m(r"\b(?:volume|sound)\b.*\b(\d{1,3})\s*%"):
-            level = int(m(r"(\d{1,3})\s*%").group(1))  # type: ignore[union-attr]
-            tool_name, tool_args = "volume", {"action": "set", "value": level}
-        elif m(r"\b(?:mute|silence)\b"):
-            tool_name, tool_args = "volume", {"action": "toggle"}
-        elif m(r"\b(?:pause|play|resume)\b.*\b(?:music|song|track|media)\b"):
-            tool_name, tool_args = "media", {"action": "play-pause"}
-        elif m(r"\b(?:screenshot|capture)\b"):
-            tool_name, tool_args = "screenshot", {}
-        elif m(r"\b(?:lock|lock the screen)\b"):
-            tool_name, tool_args = "lock_screen", {}
-        elif m(r"\bweather\b"):
-            tool_name, tool_args = "weather", {}
-        elif m(r"\b(?:run|execute)\s+(?:the\s+)?(?:command\s+)?(.+)"):
-            cmd = re.sub(r"^.*?\b(?:run|execute)\s+(?:the\s+)?(?:command\s+)?", "", text, flags=re.I).strip()
-            tool_name, tool_args = "run_shell", {"command": cmd}
-        elif m(r"\b(?:set\s+)?(?:a\s+)?timer\b"):
+        # URLs win early — "open https://..." should open_url, not open_app.
+        if m(r"(https?://\S+|www\.\S+|open\s+([\w-]+\.[a-z]{2,}))"):
+            urlm = m(r"(https?://\S+|www\.\S+)")
+            url = (urlm.group(1) if urlm else m(r"(?:open\s+)([\w-]+\.[a-z]{2,}\S*)").group(1))  # type: ignore[union-attr]
+            if not url.startswith("http"):
+                url = "https://" + url
+            return "open_url", {"url": url}
+
+        if m(r"\b(?:what('|i) s? (?:the )?time|current time|time is it)\b"):
+            return "get_time", {}
+        if m(r"\b(?:what('|i) s? (?:the )?date|what day is it|today('s)? (?:date|day)|current date)\b"):
+            return "get_time", {}
+
+        if m(r"\b(?:system status|status report|status check|diagnostics?|health check|how (?:is|are) (?:the )?(?:system|machine|pc|computer|server)|cpu (?:usage|load|use)|ram (?:usage|free|use)|memory (?:usage|free|use)|battery (?:level|status|life)|disk (?:usage|space|free)|how' s the (?:cpu|machine|system))\b"):
+            return "system_status", {}
+        if m(r"\b(?:top (?:processes|5 processes)|what' s running|what is running|process (?:list|monitor))\b"):
+            return "list_processes", {"sort": "cpu"}
+
+        # -- power ----------------------------------------------------------
+        if m(r"\b(?:shut\s?down|power\s?off|turn\s+off)\s+(?:the\s+)?(?:pc|computer|machine|laptop|system)\b") \
+                or lowered in {"shutdown", "power off", "shut it down"}:
+            return "power", {"action": "shutdown"}
+        if m(r"\b(?:reboot|restart)\s+(?:the\s+)?(?:pc|computer|machine|laptop|system)\b") \
+                or lowered == "reboot":
+            return "power", {"action": "reboot"}
+        if m(r"\b(?:suspend|hibernate)\b|\b(?:go\s+to|put\s+(?:the\s+)?(?:pc|computer|machine|laptop)\s+to)\s+sleep\b"):
+            return "power", {"action": "suspend"}
+        if m(r"\b(?:log\s?out|sign\s?out|end (?:the |my )?session)\b"):
+            return "power", {"action": "logout"}
+
+        # -- network / bluetooth --------------------------------------------
+        if m(r"\b(?:turn\s+)?(?:wifi|wi-?fi|wireless)\s+on\b|\b(?:enable|turn\s+on)\s+(?:the\s+)?(?:wifi|wi-?fi|wireless)\b"):
+            return "network", {"action": "on"}
+        if m(r"\b(?:turn\s+)?(?:wifi|wi-?fi|wireless)\s+off\b|\b(?:disable|turn\s+off)\s+(?:the\s+)?(?:wifi|wi-?fi|wireless)\b"):
+            return "network", {"action": "off"}
+        if m(r"\b(?:list|show|scan(?:\s+for)?)\s+(?:the\s+)?(?:wifi|wi-?fi|wireless)\s*(?:networks?)?\b"):
+            return "network", {"action": "list"}
+        nm = m(r"\b(?:connect|join)\s+(?:to\s+)?(?:the\s+)?(?:wifi|wi-?fi|network)\s+(.+)")
+        if nm and nm.group(1).strip():
+            ssid = nm.group(1).strip()
+            if ssid.lower() not in {"wifi", "network", "internet"}:
+                return "network", {"action": "connect", "ssid": ssid}
+        cm = m(r"\b(?:connect|join)\s+(?:to\s+)?(?:the\s+)?(.+)")
+        if cm and re.search(r"wi-?fi|wireless|network", cm.group(1)):
+            ssid = re.sub(r"\b(?:the\s+)?(?:wifi|wi-?fi|wireless|network)\b\s*",
+                          "", cm.group(1)).strip(" .")
+            if ssid:
+                return "network", {"action": "connect", "ssid": ssid}
+            return "network", {"action": "status"}
+        if m(r"\b(?:network|internet|wifi|wi-?fi)\s+status\b|\bis\s+(?:the\s+)?(?:network|internet|wifi)\s+(?:up|working|on)\b"):
+            return "network", {"action": "status"}
+        if m(r"\b(?:turn\s+)?bluetooth\s+on\b"):
+            return "bluetooth", {"action": "on"}
+        if m(r"\b(?:turn\s+)?bluetooth\s+off\b"):
+            return "bluetooth", {"action": "off"}
+        if m(r"\b(?:bluetooth|bt)\s+(?:devices|list)\b|\blist\s+(?:the\s+)?bluetooth\b"):
+            return "bluetooth", {"action": "list"}
+        bm = m(r"\b(?:connect|pair)\s+(?:to\s+)?(?:the\s+)?bluetooth\s+(.+)")
+        if bm and bm.group(1).strip():
+            return "bluetooth", {"action": "connect", "target": bm.group(1).strip()}
+
+        # -- network security ops (nmap / aircrack-ng) -------------------------
+        if m(r"\b(?:scan|sweep)\s+(?:the\s+|my\s+|local\s+|home\s+|whole\s+|entire\s+)*network\b"
+             r"|\bnetwork\s+(?:scan|sweep)\b|\bnmap\s+(?:scan|sweep)\b|\bping\s+sweep\b"):
+            return "netsec", {"action": "scan"}
+        if m(r"\bwhat(?:'s| is)? (?:on|connected to|attached to|using) (?:the |my )?(?:network|lan|wifi)\b"
+             r"|\bwhat\s+devices?\s+(?:are\s+)?(?:on|connected to|attached to|using)\b"
+             r"|\bwho(?:'s| is)? (?:on|using|connected to) (?:the |my )?(?:network|lan|wifi)\b"
+             r"|\b(?:list|show|find|see)\s+(?:all\s+)?(?:the\s+)?(?:devices?|hosts?)\s+(?:on|connected to|in)\s+(?:the\s+|my\s+)?(?:network|lan|wifi)\b"
+             r"|\bdevices?\s+(?:on|in)\s+(?:the\s+|my\s+)?(?:network|lan|wifi)\b"):
+            return "netsec", {"action": "devices"}
+        pm = m(r"\b(?:port\s+scan|scan\s+(?:the\s+)?ports?\s+(?:on|of))\s+(.+)$")
+        if pm and pm.group(1).strip():
+            return "netsec", {"action": "ports", "target": pm.group(1).strip()}
+        if m(r"\b(?:enable|start|turn\s+on|put)\b.*\bmonitor\s+mode\b|\bmonitor\s+mode\s+(?:on|enable|start)\b"):
+            return "netsec", {"action": "monitor_on"}
+        if m(r"\b(?:disable|stop|turn\s+off|leave|exit)\b.*\bmonitor\s+mode\b|\bmonitor\s+mode\s+(?:off|disable|stop)\b"):
+            return "netsec", {"action": "monitor_off"}
+        dm = m(r"\bde-?auth(?:enticate|ication)?\s+(.+)$")
+        km = m(r"\bkick\s+(.+?)\s+off\s+(?:the\s+|my\s+)?(?:network|wifi|lan)\b")
+        if dm or km:
+            tgt = ((dm.group(1) if dm else "") or (km.group(1) if km else "")).strip()
+            cnt = re.search(r"\b(\d{1,3})\b", tgt)
+            dcount = int(cnt.group(1)) if cnt and int(cnt.group(1)) <= 250 else 5
+            tgt = re.sub(r"\b\d{1,3}\b\s*(?:packets?|frames?|times?)?", " ", tgt).strip()
+            tgt = re.sub(r"\s+(?:packets?|frames?|times?|on|via|from)\s+\S+$", "", tgt).strip()
+            dargs: dict[str, Any] = {"action": "deauth", "count": dcount}
+            if tgt:
+                dargs["target"] = tgt
+            return "netsec", dargs
+        if m(r"\b(?:capture|grab|get|sniff)\b.*\bhandshake\b|\b(?:start|run)\s+airodump\b"
+             r"|\bscan\s+(?:for\s+)?(?:access\s+points?|aps)\b"):
+            return "netsec", {"action": "capture"}
+        cm = m(r"\bcrack\s+(?:the\s+)?(?:handshake|wpa|cap(?:ture)?|wifi(?:\s+password)?)\s*(?:file)?\s*(?:with|using)?\s*(.*)$")
+        if cm:
+            rest = (cm.group(1) or "").strip()
+            cargs: dict[str, Any] = {"action": "crack"}
+            capm = re.search(r"(\S+\.(?:cap|pcap))(?:\s|$)|(\S*jarvis-captures\S*)", rest)
+            if capm:
+                cargs["target"] = capm.group(1) or capm.group(2)
+            wlm = re.search(r"(\S*rockyou\S*|\S+wordlist\S*|\S+\.txt|\S+dic\S*)", rest)
+            if wlm:
+                cargs["wordlist"] = wlm.group(1)
+            return "netsec", cargs
+
+        # -- keyboard / mouse -------------------------------------------------
+        # 'type ...' keeps the raw text (case, elongations, punctuation intact).
+        if re.match(r"^(?:type|write)\s+", lowered):
+            tm = re.search(r"\b(?:type|write)\s+(?:out\s+|in\s+)?(.+?)\s*$", text.strip(), re.I | re.S)
+            if tm and tm.group(1).strip():
+                return "type_text", {"text": tm.group(1).strip()}
+        km = m(r"\b(?:press|hit|tap)\s+(?:the\s+)?([\w+ ]+?)(?:\s+keys?)?$")
+        if km:
+            keys = [k for k in re.split(r"[\s+]+", km.group(1).strip()) if k]
+            if keys:
+                return "press_keys", {"keys": keys}
+        if m(r"\bright\s*click\b|\bmiddle\s*click\b|\bclick\b"):
+            button = "left"
+            if m(r"\bright\s*click\b"):
+                button = "right"
+            elif m(r"\bmiddle\s*click\b"):
+                button = "middle"
+            return "mouse", {"action": "click", "button": button}
+        if m(r"\bscroll\s+(?:up|down)\b"):
+            return "mouse", {"action": "scroll", "direction": "up" if "up" in lowered else "down"}
+        mm = m(r"\b(?:move|put)\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:to|at)\s+(\d{1,5})\s*[, ]\s*(\d{1,5})")
+        if mm:
+            return "mouse", {"action": "move", "x": int(mm.group(1)), "y": int(mm.group(2))}
+
+        # -- workspace / windows ----------------------------------------------
+        if m(r"\b(?:next|following) workspace\b"):
+            return "workspace", {"action": "next", "number": 1}
+        if m(r"\b(?:previous|prior|last) workspace\b"):
+            return "workspace", {"action": "prev", "number": 1}
+        wm = m(r"\b(?:go\s+to|switch\s+to|move\s+to|jump\s+to)?\s*workspace\s+(\d{1,2})\b")
+        if wm:
+            return "workspace", {"action": "switch", "number": int(wm.group(1))}
+        if m(r"\bclose\s+(?:this|the|that|active)?\s*window\b"):
+            return "close_window", {"match": ""}
+        cw = m(r"\bclose\s+(?:the\s+)?(.+?)\s*(?:window|app|application)$")
+        if cw:
+            return "close_window", {"match": cw.group(1).strip()}
+        fm = m(r"\bfocus\s+(?:the\s+)?(.+?)(?:\s+window)?$")
+        if fm and not m(r"\bfocus\s+on\b"):
+            target = fm.group(1).strip()
+            if target and not target.startswith("on ") and target not in {"me"}:
+                return "focus_window", {"match": target}
+
+        if m(r"\b(?:mute|unmute|silence)\b"):
+            action = "unmute" if "unmute" in lowered else "toggle"
+            return "volume", {"action": action}
+        if m(r"\b(?:volume|sound|audio)\b.*\b(\d{1,3})\s*%?"):
+            num = m(r"\b(\d{1,3})\s*%") or m(r"\b(\d{1,3})\b")
+            if num is None:
+                return None
+            level = max(0, min(100, int(num.group(1))))
+            return "volume", {"action": "set", "value": level}
+        if m(r"\b(?:volume|sound|audio)\b.*\b(?:up|louder|increase|raise|higher)\b"):
+            return "volume", {"action": "up"}
+        if m(r"\b(?:volume|sound|audio)\b.*\b(?:down|quieter|decrease|lower|reduce|soften)\b"):
+            return "volume", {"action": "down"}
+        if m(r"\b(?:volume|sound|audio)\b.*\b(?:get|what|level|show|current|how (?:is|loud))\b"):
+            return "volume", {"action": "get"}
+
+        if m(r"\bbrightness\b.*\b(\d{1,3})\s*%?"):
+            num = m(r"\b(\d{1,3})\s*%") or m(r"\b(\d{1,3})\b")
+            if num is None:
+                return None
+            level = max(0, min(100, int(num.group(1))))
+            return "brightness", {"action": "set", "value": level}
+        if m(r"\bbrightness\b.*\b(?:up|increase|raise|brighter|higher)\b"):
+            return "brightness", {"action": "up"}
+        if m(r"\bbrightness\b.*\b(?:down|decrease|lower|dim|darker)\b"):
+            return "brightness", {"action": "down"}
+        if m(r"\bbrightness\b.*\b(?:get|what|level|show|current)\b"):
+            return "brightness", {"action": "get"}
+
+        if m(r"\b(?:screenshot|capture (?:the )?(?:screen|display)|take (?:a )?screenshot|grab (?:the )?screen)\b"):
+            return "screenshot", {}
+        if m(r"\block (?:the |my )?(?:screen|session|pc|computer|laptop|display|machine)\b"):
+            return "lock_screen", {}
+
+        if m(r"\b(?:pause|play|resume|stop)\b.*\b(?:music|song|track|playback|media|video)\b") \
+                or m(r"\b(?:next|previous|prev)\b.*\b(?:track|song|song|song|song)\b"):
+            action = "play-pause"
+            if m(r"\bnext\b"):
+                action = "next"
+            elif m(r"\b(?:previous|prev)\b"):
+                action = "previous"
+            elif m(r"\bstop\b"):
+                action = "stop"
+            return "media", {"action": action}
+        if m(r"\b(?:what (?:song|track|music) (?:is )?playing|now playing)\b"):
+            return "media", {"action": "status"}
+
+        # -- site-specific search: "search ai on youtube" ----------------------
+        ym = m(r"\b(?:search|find|look\s?up|play|watch)\s+(?:for\s+)?(.+?)\s+(?:on|in|via)\s+youtube\b")
+        if ym and ym.group(1).strip():
+            return "open_url", {"url": "https://www.youtube.com/results?search_query=" + quote_plus(ym.group(1).strip())}
+        sm = m(r"^(?:open|go\s+to|launch|start)\s+(youtube|reddit|github|gmail|google)$")
+        if sm:
+            return "open_url", {"url": f"https://{'youtube' if sm.group(1) == 'gmail' else sm.group(1)}.com"}
+
+        if m(r"\b(?:open|launch|start|fire up|bring up)\s+(?:the\s+)?(.+)"):
+            app = re.sub(r"^(?:please\s+)?(?:open|launch|start|fire up|bring up)\s+(?:the\s+)?", "", lowered).strip(" .!")
+            app = re.sub(r"\b(?:and|then|please)\b.*$", "", app).strip(" .!")
+            # don't swallow search-like phrases — those are web_search material
+            if app and len(app) <= 60 \
+                    and not m(r"\bopen\s+(?:a|an|the|source|the source|a file|the file|a window|a tab|a link)\b") \
+                    and not re.search(r"\b(?:search|look\s?up|google|find|youtube|reddit)\b", app):
+                return "open_app", {"name": app}
+        rm = re.match(r"^(?:run|execute|shell)\s+(?:the\s+)?(?:command\s+)?(.+)", lowered)
+        if rm:
+            cmd = rm.group(1).strip()
+            if cmd:
+                # keep the original case — shell tools like nmap need -sS, not -ss
+                rm2 = re.match(r"^(?:run|execute|shell)\s+(?:the\s+)?(?:command\s+)?(.+)",
+                               raw, re.I | re.S)
+                cmd = (rm2.group(1) if rm2 else cmd).strip()
+                return "run_shell", {"command": cmd}
+
+        if m(r"\b(?:set\s+)?(?:a\s+)?timer\b"):
             mins = re.search(r"(\d+)\s*(?:min|minute)", lowered)
             secs = re.search(r"(\d+)\s*(?:sec|second)", lowered)
             hrs = re.search(r"(\d+)\s*(?:hour|hr)", lowered)
             total = (int(hrs.group(1)) * 3600 if hrs else 0) + (int(mins.group(1)) * 60 if mins else 0) + (int(secs.group(1)) if secs else 0)
-            tool_name, tool_args = "set_timer", {"seconds": total or 60, "label": "Timer complete"}
-        elif m(r"\b(?:search|look up|google)\b\s+(?:for\s+)?(.+)"):
-            q = re.sub(r"^.*?\b(?:search|look up|google)\b\s+(?:for\s+)?", "", lowered).strip(" .?!")
-            tool_name, tool_args = "web_search", {"query": q}
-        elif m(r"\b(?:remember|note)\b\s+(?:that\s+)?(.+)"):
-            body = re.sub(r"^.*?\b(?:remember|note)\b\s+(?:that\s+)?", "", text, flags=re.I).strip()
-            reply = (f"Noted, {config.USER_NAME}: {body}. " if body else "") + \
-                    "My language core isn't connected yet, so I can only store that in this session's context."
-        elif m(r"\b(?:hello|hi|hey|jarvis)\b") and len(lowered) < 30:
-            reply = (f"Online and listening, {config.USER_NAME}. "
-                     "My language core isn't configured yet — add a free API key and I'll be fully conversational.")
-        elif m(r"\b(?:help|what can you do)\b"):
-            reply = ("I can already control this machine: open apps, windows, volume, brightness, media, "
-                     "screenshots, files, shell commands, web search, weather, timers and memory. "
-                     "Natural conversation needs an LLM key in .env.")
+            if total > 0:
+                return "set_timer", {"seconds": total, "label": "Timer complete"}
 
-        if tool_name:
-            risky, reason = tools.is_risky(tool_name, tool_args)
-            approved = True
-            if risky and config.CONFIRM_RISKY:
-                await send({"type": "state", "state": "WARNING"})
-                approved = await confirm(tool_name, tool_args, reason)
-            if approved:
-                await send({"type": "tool_call", "name": tool_name, "args": tool_args})
-                await send({"type": "state", "state": "PROCESSING"})
-                result = await tools.execute(tool_name, tool_args)
-                await send({"type": "tool_result", "name": tool_name, "result": result[:1500]})
-                await send({"type": "log", "level": "info", "msg": f"{tool_name} → {result.splitlines()[0][:160]}"})
-                lines = [ln for ln in result.strip().splitlines() if ln.strip()]
-                if tool_name == "web_search":
-                    titles = [ln[2:].strip() for ln in lines if ln.startswith("- ")]
-                    if titles:
-                        reply = "Top results: " + ", ".join(titles[:3]) + ". Details in the log."
-                    else:
-                        reply = "I searched but found nothing solid. Try rephrasing."
-                else:
-                    reply = " · ".join(lines[:3])[:280] if lines else "Done."
-                    if len(result) > 220:
-                        reply += " — details in the log."
+        if m(r"\b(?:search|look up|google|find out about)\b\s+(?:for\s+)?(.+)"):
+            q = re.sub(r"^.*?\b(?:search|look up|google|find out about)\b\s+(?:for\s+)?", "", lowered).strip(" .?!")
+            if q and len(q) <= 120:
+                return "web_search", {"query": q}
+
+        return None
+
+    # -- execute one tool with the confirm gate ---------------------------
+    async def _execute_tool(self, name: str, args: dict[str, Any], send: SendFn, confirm: ConfirmFn) -> str:
+        risky, reason = tools.is_risky(name, args)
+        approved = True
+        if risky and config.CONFIRM_RISKY:
+            await send({"type": "state", "state": "WARNING"})
+            approved = await confirm(name, args, reason)
+        if not approved:
+            await send({"type": "log", "level": "warn", "msg": f"Denied: {name}"})
+            return "denied by user"
+        await send({"type": "tool_call", "name": name, "args": args})
+        await send({"type": "state", "state": "PROCESSING"})
+        result = await tools.execute(name, args)
+        await send({"type": "log", "level": "info", "msg": f"{name} → {result.splitlines()[0][:160]}"})
+        await send({"type": "tool_result", "name": name, "result": result[:1500]})
+        return result
+
+    # -- turn a tool result into a short spoken line ----------------------
+    def _summarize_result(self, name: str, args: dict[str, Any], result: str) -> str:
+        if result.startswith("denied"):
+            return "Authorization denied. I won't run that."
+        if result.startswith("error"):
+            return f"That hit a snag: {result.splitlines()[0][:160]}"
+        lines = [ln for ln in result.strip().splitlines() if ln.strip()]
+        if not lines:
+            return "Done."
+        if name == "web_search":
+            titles = [ln[2:].strip() for ln in lines if ln.startswith("- ")]
+            return ("Top results: " + ", ".join(titles[:3]) + ".") if titles else "I searched but found nothing solid. Try rephrasing."
+        if name == "get_time":
+            return lines[0][:200]
+        if name == "screenshot":
+            return "Saved to your Pictures folder."
+        if name == "open_app":
+            app = (args.get("name") or "the app")
+            return f"Opening {app}." if "error" not in result.lower() else f"Couldn't open {app}: {lines[0][:120]}"
+        if name == "open_url":
+            url = str(args.get("url") or "")
+            if "youtube.com/results" in url:
+                return "Searching YouTube."
+            return "Opening it in the browser."
+        if name == "lock_screen":
+            return "Locking up. Be well, Commander."
+        if name == "system_status":
+            return " · ".join(lines[:4])[:300] + (" — full report in the log." if len(result) > 260 else "")
+        if name == "media" and args.get("action") == "status":
+            return lines[0][:200] or "Nothing is playing."
+        if name == "volume" or name == "brightness":
+            return lines[0][:160]
+        if name == "set_timer":
+            return "Timer's set."
+        if name == "type_text":
+            return "Typed."
+        if name == "netsec":
+            action = (args.get("action") or "").lower()
+            first = lines[0][:220]
+            if action == "devices":
+                return f"{len(lines)} device(s) on the network: " + ", ".join(
+                    (ln.split()[0] if ln.split() else "?") for ln in lines[:8])[:200]
+            if action == "capture":
+                return first.splitlines()[0][:220]
+            return first
+        if name in {"press_keys", "mouse", "workspace", "close_window",
+                    "focus_window", "network", "bluetooth", "power"}:
+            return lines[0][:200] if not result.strip().endswith("(no output)") else "Done."
+        if name == "run_shell":
+            return (lines[-1] or lines[0])[:240]
+        return " · ".join(lines[:3])[:300]
+
+    # -- no-API-key mode ---------------------------------------------------
+    async def _offline_reply(self, text: str, session: str, send: SendFn, confirm: ConfirmFn) -> None:
+        lowered = text.lower().strip().rstrip(" .?!")
+        cmd_list = self._match_commands(text)
+
+        if cmd_list:
+            parts: list[str] = []
+            for name, args in cmd_list:
+                result = await self._execute_tool(name, args, send, confirm)
+                if name == "open_app" and result.startswith("error: no installed application"):
+                    query = args.get("name") or ""
+                    search_result = await self._execute_tool(
+                        "web_search", {"query": query}, send, confirm)
+                    parts.append(f"I couldn't find an app called '{query}' — I searched the web instead. "
+                                 f"{self._summarize_result('web_search', {}, search_result)}")
+                    continue
+                parts.append(self._summarize_result(name, args, result))
+            reply = " ".join(p for p in parts if p).strip() or "Done."
+        else:
+            reply = None
+            if re.search(r"\b(?:remember|note)\b\s+(?:that\s+)?(.+)", lowered):
+                body = re.sub(r"^.*?\b(?:remember|note)\b\s+(?:that\s+)?", "", text, flags=re.I).strip()
+                reply = (f"Noted, {config.USER_NAME}: {body}. " if body else "Noted. ") + \
+                        "My language core isn't connected yet, so that's session-only for now."
+            elif re.search(r"\b(?:hello|hi|hey|jarvis|good (?:morning|evening|afternoon))\b", lowered) and len(lowered) < 30:
+                reply = (f"Online and listening, {config.USER_NAME}. "
+                         "Add a free LLM key in .env (or point me at FreeLLMAPI) and I'll be fully conversational. "
+                         "For now I still run every system command instantly.")
+            elif re.search(r"\b(?:help|what can you do)\b", lowered):
+                reply = ("I control this machine: apps, windows, workspace, volume, brightness, media, screenshots, "
+                         "files, shell, web search, weather, timers, clipboard and memory. "
+                         "Connect an LLM key for open conversation; system commands work instantly either way.")
             else:
-                await send({"type": "log", "level": "warn", "msg": f"Denied: {tool_name}"})
-                reply = "Authorization denied. I won't run that."
-
-        if reply is None:
-            reply = (f"My language core isn't connected yet, {config.USER_NAME}. "
-                     "Put an API key in .env (LLM_API_KEY) and restart me, or ask for a system command "
-                     "like 'open firefox', 'system status' or 'volume 40'.")
+                reply = (f"My language core isn't connected yet, {config.USER_NAME}. "
+                         "Set LLM_API_KEY in .env and restart me. Meanwhile I'll still run system commands "
+                         "like 'open firefox', 'system status' or 'volume 40' immediately.")
 
         memory.add_message(session, "assistant", reply)
         await send({"type": "assistant_final", "text": reply})
