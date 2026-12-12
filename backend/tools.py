@@ -563,9 +563,13 @@ async def tool_netsec(args: dict) -> str:
     target = (args.get("target") or "").strip()
     count = _bounded_int(args.get("count"), 1, 250, 5)
 
+    # Interface/CIDR probes are sync subprocess calls (up to 5s timeout each);
+    # push them off the event loop so parallel chat keeps streaming.
+    _loop = asyncio.get_running_loop()
+
     # -- discovery (safe, no confirmation) ---------------------------------
     if action in ("scan", "devices"):
-        tgt = target or _local_cidr()
+        tgt = target or await _loop.run_in_executor(None, _local_cidr)
         if _has("nmap"):
             res = await _run(["nmap", "-sn", tgt], timeout=90)
         elif _has("arp-scan"):
@@ -604,13 +608,13 @@ async def tool_netsec(args: dict) -> str:
     if action in ("monitor_on", "monitor_off"):
         if not _has("airmon-ng"):
             return "error: aircrack-ng is not installed — run: sudo pacman -S aircrack-ng"
-        iface = target or _wifi_iface()
+        iface = target or await _loop.run_in_executor(None, _wifi_iface)
         sub = "start" if action == "monitor_on" else "stop"
         res = await _run(["sudo", "-n", "airmon-ng", sub, iface], timeout=60)
         if not res["ok"]:
             return _root_hint(res) or _fmt_run(res)
         if action == "monitor_on":
-            mon = _monitor_iface()
+            mon = await _loop.run_in_executor(None, _monitor_iface)
             return (f"monitor mode enabled on {mon or iface}. "
                     "Your wifi connection drops while it is in monitor mode.")
         return "monitor mode disabled — say 'connect to <network>' to get back online."
@@ -618,7 +622,7 @@ async def tool_netsec(args: dict) -> str:
     if action == "capture":
         if not _has("airodump-ng"):
             return "error: aircrack-ng is not installed — run: sudo pacman -S aircrack-ng"
-        iface = target or _monitor_iface()
+        iface = target or await _loop.run_in_executor(None, _monitor_iface)
         if not iface:
             return "error: no monitor-mode interface yet — say 'enable monitor mode' first."
         capdir = Path.home() / "jarvis-captures"
@@ -643,7 +647,7 @@ async def tool_netsec(args: dict) -> str:
         if not _has("aireplay-ng"):
             return "error: aircrack-ng is not installed — run: sudo pacman -S aircrack-ng"
         bssid = target
-        iface = (args.get("iface") or "").strip() or _monitor_iface()
+        iface = (args.get("iface") or "").strip() or await _loop.run_in_executor(None, _monitor_iface)
         client = (args.get("client") or "").strip()
         if not bssid:
             return "error: deauth needs a target BSSID (from 'scan for access points')."

@@ -438,7 +438,6 @@ function setMicUi(active) {
 }
 
 function beginListening() {
-  if (state.busy) { toast('Busy', 'JARVIS is still working on the last command.', 'warn'); return; }
   stopSpeaking();
   recError = '';
   wantWhisper = false;
@@ -640,11 +639,9 @@ function setLink(online) {
    ════════════════════════════════════════════════════════════════════════ */
 
 const messagesEl = () => $('#messages');
-let streamMsg = null;
-let streamBody = null;
-let streamBuf = '';
-let toolMsg = null;
-let toolBox = null;
+const streams = new Map();   // sid -> { msg, body, buf } — parallel reply bubbles
+const toolBoxes = new Map(); // sid -> { msg, box } — parallel tool-chip groups
+let confirmQueue = [];       // risky dialogs shown one at a time
 
 function scrollChat() {
   const box = messagesEl();
@@ -711,33 +708,33 @@ function buildActions(text) {
   return actions;
 }
 
-function streamStart() {
-  streamBuf = '';
+function streamStart(sid) {
   const created = createMessage('assistant', '', { streaming: true, live: true });
   if (!created) return;
-  streamMsg = created.msg;
-  streamBody = created.body;
-  streamMsg.classList.add('streaming');
+  created.msg.classList.add('streaming');
+  streams.set(sid, { msg: created.msg, body: created.body, buf: '' });
 }
 
-function streamAppend(chunk) {
-  if (!streamMsg) streamStart();
-  if (!streamBody) return;
-  streamBuf += chunk;
-  streamBody.textContent = streamBuf;
-  showCaption(streamBuf);
+function streamAppend(sid, chunk) {
+  let s = streams.get(sid);
+  if (!s) { streamStart(sid); s = streams.get(sid); }
+  if (!s) return;
+  s.buf += chunk;
+  s.body.textContent = s.buf;
+  showCaption(s.buf);
   const box = messagesEl();
   if (box && box.scrollHeight - box.scrollTop - box.clientHeight < 180) scrollChat();
 }
 
-function streamFinish(text) {
-  const finalText = (text || streamBuf || '').trim();
-  if (!streamMsg) {
+function streamFinish(sid, text) {
+  const s = streams.get(sid);
+  const finalText = (text || (s ? s.buf : '')).trim();
+  if (!s) {
     if (finalText) createMessage('assistant', finalText);
   } else {
-    streamMsg.classList.remove('streaming');
-    streamBody.innerHTML = renderMarkdown(finalText);
-    const meta = streamMsg.querySelector('.msg-meta');
+    s.msg.classList.remove('streaming');
+    s.body.innerHTML = renderMarkdown(finalText);
+    const meta = s.msg.querySelector('.msg-meta');
     if (meta) {
       meta.textContent = 'JARVIS';
       const stamp = document.createElement('span');
@@ -745,32 +742,29 @@ function streamFinish(text) {
       stamp.textContent = timeString();
       meta.appendChild(stamp);
     }
-    streamMsg.appendChild(buildActions(finalText));
+    s.msg.appendChild(buildActions(finalText));
+    streams.delete(sid);
   }
-  streamMsg = null;
-  streamBody = null;
-  streamBuf = '';
-  toolMsg = null;
-  toolBox = null;
   showCaption('');
   scrollChat();
 }
 
-function ensureToolBox() {
-  if (toolBox) return toolBox;
+function ensureToolBox(sid) {
+  let entry = toolBoxes.get(sid);
+  if (entry) return entry.box;
   const created = createMessage('assistant', '', { actions: false });
   if (!created) return null;
   created.meta.textContent = 'executing';
   created.msg.classList.add('tool-msg');
-  toolMsg = created.msg;
-  toolBox = document.createElement('div');
-  toolBox.className = 'tools';
-  created.msg.appendChild(toolBox);
-  return toolBox;
+  const box = document.createElement('div');
+  box.className = 'tools';
+  created.msg.appendChild(box);
+  toolBoxes.set(sid, { msg: created.msg, box });
+  return box;
 }
 
-function addToolChip(name, args) {
-  const box = ensureToolBox();
+function addToolChip(name, args, tid, sid) {
+  const box = ensureToolBox(sid);
   if (!box) return null;
   const chip = document.createElement('div');
   chip.className = 'tool-chip';
@@ -782,7 +776,8 @@ function addToolChip(name, args) {
   const argText = args && Object.keys(args).length ? JSON.stringify(args, null, 2) : '';
   detail.textContent = argText ? `args ${argText}` : '';
   chip._detail = detail;
-  toolMsg.appendChild(detail);
+  chip._tid = tid || null;
+  created_msg_append(box, detail);
 
   chip.addEventListener('click', () => {
     detail.hidden = !detail.hidden;
@@ -794,15 +789,29 @@ function addToolChip(name, args) {
   return chip;
 }
 
-function finishToolChip(name, result) {
-  const chips = $$('.tool-chip', toolBox || document);
-  const chip = [...chips].reverse().find((c) => c.querySelector('.tool-name')?.textContent === name && !c.classList.contains('done'));
-  if (!chip) return;
-  chip.classList.add('done');
-  const preview = String(result || '').trim().split('\n')[0].slice(0, 80);
-  const slot = chip.querySelector('.tool-result');
-  if (slot) slot.textContent = preview ? ' · ' + preview : '';
-  if (result && chip._detail) chip._detail.textContent = String(result).slice(0, 4000);
+function finishToolChip(tid, name, result, sid) {
+  // Prefer exact tid pairing (parallel-safe); fall back to name+box.
+  const boxes = sid && toolBoxes.has(sid) ? [toolBoxes.get(sid).box] : [...toolBoxes.values()].map((e) => e.box);
+  for (const box of boxes) {
+    const chips = $$('.tool-chip', box);
+    const chip = [...chips].reverse().find((c) =>
+      (tid && c._tid === tid) ||
+      (!tid && c.querySelector('.tool-name')?.textContent === name && !c.classList.contains('done')));
+    if (chip) {
+      chip.classList.add('done');
+      const preview = String(result || '').trim().split('\n')[0].slice(0, 80);
+      const slot = chip.querySelector('.tool-result');
+      if (slot) slot.textContent = preview ? ' · ' + preview : '';
+      if (result && chip._detail) chip._detail.textContent = String(result).slice(0, 4000);
+      return;
+    }
+  }
+}
+
+function created_msg_append(box, detail) {
+  // detail lives on the group message, matching the original chip layout
+  const group = box.closest('.msg') || box.parentElement;
+  if (group) group.appendChild(detail);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -821,15 +830,14 @@ function handleMessage(message) {
       break;
 
     case 'assistant_delta':
-      streamAppend(message.text || '');
+      streamAppend(message.sid || 'main', message.text || '');
       setBusy(true);
       break;
 
     case 'assistant_final': {
       const text = (message.text || '').trim();
-      streamFinish(text);
-      state.busy = false;
-      setBusy(false);
+      streamFinish(message.sid || 'main', text);
+      setBusy(streams.size > 0);
       if (text) {
         addLog('ai', text);
         speak(text);
@@ -839,15 +847,14 @@ function handleMessage(message) {
     }
 
     case 'tool_call':
-      state.busy = true;
       setBusy(true);
-      addToolChip(message.name || 'tool', message.args || {});
+      addToolChip(message.name || 'tool', message.args || {}, message.tid, message.sid || 'main');
       addLog('info', `→ ${message.name}`);
       orb?.pulse(0.9);
       break;
 
     case 'tool_result':
-      finishToolChip(message.name || '', message.result || '');
+      finishToolChip(message.tid, message.name || '', message.result || '', message.sid || 'main');
       orb?.pulse(0.4);
       break;
 
@@ -1505,6 +1512,16 @@ function paletteKeydown(event) {
 let pendingConfirm = null;
 
 function openConfirm(request) {
+  if (pendingConfirm) {
+    // Another risky action is already awaiting a decision — queue this one.
+    confirmQueue.push(request);
+    addLog('warn', `Queued approval: ${request.tool}`);
+    return;
+  }
+  showConfirm(request);
+}
+
+function showConfirm(request) {
   pendingConfirm = request;
   state.modalOpen = true;
   const modal = $('#modal');
@@ -1524,7 +1541,9 @@ function resolveConfirm(approved) {
   pendingConfirm = null;
   state.modalOpen = false;
   $('#modal').hidden = true;
-  applyState(approved ? 'PROCESSING' : 'IDLE');
+  const next = confirmQueue.shift();
+  if (next) showConfirm(next);
+  else applyState(approved ? 'PROCESSING' : 'IDLE');
 }
 
 function toast(title, message, kind = 'ok', ttl = 4200) {
@@ -1559,7 +1578,6 @@ function autosize() {
 function sendText(text) {
   const value = String(text || '').trim();
   if (!value) return;
-  if (state.busy) { toast('Busy', 'Still working on the last command.', 'warn'); return; }
   if (!state.link) {
     toast('Offline', 'Backend is not connected. Start run.sh and retry.', 'error');
     applyState('IDLE');
@@ -1572,16 +1590,9 @@ function sendText(text) {
   if (input) { input.value = ''; autosize(); }
   $('#suggestions')?.classList.add('hidden');
 
-  state.busy = true;
   setBusy(true);
   applyState('THINKING');
-  toolMsg = null;
-  toolBox = null;
-  streamMsg = null;
-  streamBody = null;
-  streamBuf = '';
   if (!send({ type: 'user_text', text: value })) {
-    state.busy = false;
     setBusy(false);
     applyState('IDLE');
     toast('Offline', 'Lost the link before sending. Reconnecting…', 'error');
@@ -1654,11 +1665,8 @@ function clearConversation() {
   send({ type: 'clear_history' });
   const box = messagesEl();
   if (box) box.innerHTML = '';
-  streamMsg = null;
-  streamBody = null;
-  streamBuf = '';
-  toolMsg = null;
-  toolBox = null;
+  streams.clear();
+  toolBoxes.clear();
   createMessage('assistant', 'Memory wiped. Clean slate.');
   toast('History cleared', 'Conversation memory for this session is empty.');
 }
@@ -1669,7 +1677,7 @@ function resetSession() {
   state.historyLoaded = false;
   const box = messagesEl();
   if (box) box.innerHTML = '';
-  streamMsg = null; streamBody = null; streamBuf = ''; toolMsg = null; toolBox = null;
+  streams.clear(); toolBoxes.clear();
   state.logs = [];
   layoutStage();
   closePanel();

@@ -11,8 +11,15 @@ from .config import DATA_DIR
 
 _DB_PATH = DATA_DIR / "jarvis.db"
 _lock = threading.Lock()
+# WAL + synchronous=NORMAL: commits stop fsyncing the whole journal on every
+# chat message (was 180-310ms per insert on this disk, freezing the event
+# loop); they now land in ~1ms and durability survives power loss at
+# checkpoint time, which is fine for conversation history.
 _conn = sqlite3.connect(_DB_PATH, check_same_thread=False)
 _conn.row_factory = sqlite3.Row
+_conn.execute("PRAGMA journal_mode=WAL")
+_conn.execute("PRAGMA synchronous=NORMAL")
+_conn.execute("PRAGMA busy_timeout=5000")
 
 _conn.executescript(
     """

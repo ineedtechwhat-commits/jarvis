@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import re
+import uuid
 from datetime import datetime
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote_plus
@@ -80,6 +81,25 @@ Known facts about the user:
 """
 
     # -- background jobs ----------------------------------------------------
+    # Netsec actions that always take tens of seconds+ : background instantly
+    # instead of racing the sync budget, so the ack lands sub-second.
+    _SLOW_NETSEC = {"scan", "devices", "ports", "capture", "crack", "deauth"}
+
+    # Shell commands that are long by nature: don't race the budget at all.
+    _SHELL_LONG_RE = re.compile(
+        r"^\s*(sudo\s+)?(sleep|watch|ping|tail\s+-f|tcpdump|yes|top|btop|htop|iotop)\b")
+
+    def _is_slow(self, name: str, args: dict[str, Any]) -> bool:
+        """True → skip the inline race and hand the tool to the background
+        right away (with its confirm gate still intact)."""
+        if name == "netsec" and (args.get("action") or "").lower() in self._SLOW_NETSEC:
+            return True
+        if name == "run_shell":
+            return bool(self._SHELL_LONG_RE.match(str(args.get("command") or "")))
+        if name in ("web_search", "screenshot", "system_status"):
+            return False  # usually fast; worth racing the budget
+        risky, _ = tools.is_risky(name, args)
+        return bool(risky)
     def _bg_label(self, name: str, args: dict[str, Any]) -> str:
         """Human label for a long-running job, used in acks and completion."""
         if name == "netsec":
@@ -136,43 +156,66 @@ Known facts about the user:
     # -- public entry ------------------------------------------------------
     async def respond(self, text: str, session: str, send: SendFn, confirm: ConfirmFn) -> None:
         memory.add_message(session, "user", text)
+        sid = uuid.uuid4().hex[:8]  # stream id so parallel turns render apart
+
+        async def tsend(payload: dict) -> None:
+            await send({**payload, "sid": sid})
 
         # 1. Instant path: clear operator commands bypass the LLM completely.
         # This gives ~0ms perceived latency for apps, volume, media, screenshots,
         # status, timers and shell commands instead of waiting on a network turn.
-        # Multiple commands in one breath ("open firefox and take a screenshot")
-        # are chained and executed in order. Anything slower than SYNC_TOOL_BUDGET
-        # (nmap sweeps, captures, long shell jobs) drops to the background: the
-        # user can keep chatting and JARVIS reports back when each job finishes.
+        # Every command in the breath LAUNCHES AT ONCE (capped): three quick
+        # actions take as long as one, and known-slow jobs (nmap sweeps,
+        # captures, raw shell, risky tools) go straight to the background —
+        # JARVIS reports back as each finishes while you keep chatting.
         commands = self._match_commands(text)
         if commands:
+            sem = asyncio.Semaphore(config.MAX_PARALLEL_TOOLS)
+
+            async def launch(name: str, args: dict[str, Any]):
+                async with sem:
+                    return await self._run_inline(name, args, tsend, confirm)
+
+            jobs: list[tuple[str, dict[str, Any], Any, bool]] = []
+            for name, args in commands:
+                if self._is_slow(name, args):
+                    # Straight to the background: confirm gate still applies,
+                    # the reply below never waits on the tool.
+                    task = asyncio.ensure_future(
+                        self._execute_tool(name, args, tsend, confirm))
+                    jobs.append((name, args, task, True))
+                else:
+                    jobs.append((name, args, asyncio.ensure_future(launch(name, args)), False))
+
             parts: list[str] = []
             bg_labels: list[str] = []
-            for name, args in commands:
-                done, outcome = await self._run_inline(name, args, send, confirm)
+            for name, args, runner, slow in jobs:
+                if slow:
+                    label = self._bg_label(name, args)
+                    bg_labels.append(label)
+                    asyncio.ensure_future(
+                        self._bg_finish(runner, name, args, session, tsend, label))
+                    continue
+                done, outcome = await runner
                 if not done:
                     label = self._bg_label(name, args)
                     bg_labels.append(label)
                     asyncio.ensure_future(
-                        self._bg_finish(outcome, name, args, session, send, label))
+                        self._bg_finish(outcome, name, args, session, tsend, label))
                     continue
                 result = outcome
                 if name == "open_app" and result.startswith("error: no installed application"):
-                    # Recover gracefully: search the web instead of dead-ending.
+                    # Recover gracefully: search the web in the background.
                     query = args.get("name") or ""
-                    sdone, sres = await self._run_inline(
-                        "web_search", {"query": query}, send, confirm)
-                    if sdone:
-                        search_summary = self._summarize_result("web_search", {}, sres)
-                    else:
-                        slabel = self._bg_label("web_search", {"query": query})
-                        bg_labels.append(slabel)
-                        asyncio.ensure_future(
-                            self._bg_finish(sres, "web_search", {"query": query},
-                                            session, send, slabel))
-                        search_summary = "the search is running in the background"
-                    parts.append(f"I couldn't find an app called '{query}' on this machine, "
-                                 f"so I searched the web. {search_summary}")
+                    slabel = self._bg_label("web_search", {"query": query})
+                    bg_labels.append(slabel)
+                    stask = asyncio.ensure_future(
+                        self._execute_tool("web_search", {"query": query}, tsend, confirm))
+                    asyncio.ensure_future(
+                        self._bg_finish(stask, "web_search", {"query": query},
+                                        session, tsend, slabel))
+                    parts.append(f"I couldn't find an app called '{query}' on this machine — "
+                                 f"{slabel} is running in the background, I'll report back.")
                     continue
                 parts.append(self._summarize_result(name, args, result))
             if bg_labels:
@@ -185,13 +228,13 @@ Known facts about the user:
                                  "— I'll report back as each finishes.")
             reply = " ".join(p for p in parts if p).strip() or "Done."
             memory.add_message(session, "assistant", reply)
-            await send({"type": "assistant_final", "text": reply})
+            await tsend({"type": "assistant_final", "text": reply})
             return
 
         # 2. Conversational path: needs the language core.
         client = self._get_client()
         if client is None:
-            await self._offline_reply(text, session, send, confirm)
+            await self._offline_reply(text, session, tsend, confirm)
             return
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt()}]
@@ -199,17 +242,17 @@ Known facts about the user:
 
         for step in range(config.MAX_TOOL_STEPS):
             try:
-                final_text, tool_calls = await self._stream_turn(messages, send)
+                final_text, tool_calls = await self._stream_turn(messages, tsend)
             except Exception as exc:
-                await send({"type": "log", "level": "warn", "msg": f"LLM error: {exc}"})
-                await send({"type": "assistant_final",
+                await tsend({"type": "log", "level": "warn", "msg": f"LLM error: {exc}"})
+                await tsend({"type": "assistant_final",
                             "text": f"I couldn't reach my language core, {config.USER_NAME}. {exc}"})
                 return
 
             if not tool_calls:
                 final_text = final_text.strip() or "Done."
                 memory.add_message(session, "assistant", final_text)
-                await send({"type": "assistant_final", "text": final_text})
+                await tsend({"type": "assistant_final", "text": final_text})
                 return
 
             # Append the assistant tool-call turn exactly as required by the API.
@@ -226,15 +269,19 @@ Known facts about the user:
                 ],
             })
 
-            for tc in tool_calls:
-                name, args = tc["name"], tc["args"]
-                done, outcome = await self._run_inline(name, args, send, confirm)
+            # The model asked for several tools → run them all at once.
+            runners = [asyncio.ensure_future(
+                self._run_inline(tc["name"], tc["args"], tsend, confirm))
+                for tc in tool_calls]
+            for tc, runner in zip(tool_calls, runners):
+                name = tc["name"]
+                done, outcome = await runner
                 if done:
                     result = outcome
                 else:
-                    label = self._bg_label(name, args)
+                    label = self._bg_label(name, tc["args"])
                     asyncio.ensure_future(
-                        self._bg_finish(outcome, name, args, session, send, label))
+                        self._bg_finish(outcome, name, tc["args"], session, tsend, label))
                     result = (f"The tool is still running in the background. Do NOT wait "
                               f"for it or call it again — tell {config.USER_NAME} the job "
                               f"started and that you'll report back when it finishes.")
@@ -246,7 +293,7 @@ Known facts about the user:
 
         # Ran out of steps (32 by default — very rare)
         memory.add_message(session, "assistant", "Long task paused at the step limit.")
-        await send({"type": "assistant_final",
+        await tsend({"type": "assistant_final",
                     "text": "That was a marathon, so I've paused after a long run of steps. "
                             "Say 'continue' and I'll pick up where I left off."})
 
@@ -651,6 +698,7 @@ Known facts about the user:
 
     # -- execute one tool with the confirm gate ---------------------------
     async def _execute_tool(self, name: str, args: dict[str, Any], send: SendFn, confirm: ConfirmFn) -> str:
+        tid = uuid.uuid4().hex[:6]  # pairs tool_call ↔ tool_result when parallel
         risky, reason = tools.is_risky(name, args)
         approved = True
         if risky and config.CONFIRM_RISKY:
@@ -659,11 +707,11 @@ Known facts about the user:
         if not approved:
             await send({"type": "log", "level": "warn", "msg": f"Denied: {name}"})
             return "denied by user"
-        await send({"type": "tool_call", "name": name, "args": args})
+        await send({"type": "tool_call", "name": name, "args": args, "tid": uuid.uuid4().hex[:6]})
         await send({"type": "state", "state": "PROCESSING"})
         result = await tools.execute(name, args)
         await send({"type": "log", "level": "info", "msg": f"{name} → {result.splitlines()[0][:160]}"})
-        await send({"type": "tool_result", "name": name, "result": result[:1500]})
+        await send({"type": "tool_result", "name": name, "result": result[:1500], "tid": tid})
         return result
 
     # -- turn a tool result into a short spoken line ----------------------

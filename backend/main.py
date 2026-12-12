@@ -102,8 +102,8 @@ class Client:
         self.ws = ws
         self.session = session or f"session-{uuid.uuid4().hex[:8]}"
         self.pending: dict[str, asyncio.Future] = {}
-        self.task: asyncio.Task | None = None
-        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._turns: set[asyncio.Task] = set()
+        self._active = 0  # turns in flight, drives THINKING/IDLE
 
     async def send(self, payload: dict) -> None:
         try:
@@ -138,24 +138,19 @@ class Client:
     async def handle_user_text(self, text: str) -> None:
         if not text.strip():
             return
-        await self.send({"type": "state", "state": "THINKING"})
+        self._active += 1
+        if self._active == 1:
+            await self.send({"type": "state", "state": "THINKING"})
         try:
             await brain.respond(text, self.session, self.send, self.confirm)
         except Exception as exc:  # pragma: no cover - defensive
             await self.send({"type": "log", "level": "warn", "msg": f"Agent error: {exc}"})
             await self.send({"type": "assistant_final", "text": "Something broke on my side. Check the logs."})
         finally:
-            await self.send({"type": "state", "state": "IDLE"})
-
-    async def _work_loop(self) -> None:
-        """Process queued user texts one at a time. Long jobs drop to the
-        background inside respond(), so this loop rarely blocks for long."""
-        while True:
-            text = await self._queue.get()
-            try:
-                await self.handle_user_text(text)
-            finally:
-                self._queue.task_done()
+            self._active -= 1
+            if self._active <= 0:
+                self._active = 0
+                await self.send({"type": "state", "state": "IDLE"})
 
     async def run(self) -> None:
         await self.ws.accept()
@@ -163,7 +158,6 @@ class Client:
         await self.send({"type": "hello", "config": config.public_config(), "session": self.session})
         await self.send(_gather_metrics())
         metrics_task = asyncio.create_task(self.metrics_loop())
-        self.task = asyncio.create_task(self._work_loop())
 
         try:
             while True:
@@ -178,15 +172,16 @@ class Client:
                     text = str(msg.get("text") or "")
                     if not text.strip():
                         continue
-                    depth = self._queue.qsize()
-                    if depth >= 8:
+                    if len(self._turns) >= config.MAX_PARALLEL_TURNS:
                         await self.send({"type": "log", "level": "warn",
-                                         "msg": "Too many queued messages — finish those first."})
+                                         "msg": "That's more than I can juggle at once — one moment."})
                         continue
-                    if depth:
-                        await self.send({"type": "log", "level": "info",
-                                         "msg": "Queued — I'll take it right after the current task."})
-                    self._queue.put_nowait(text)
+                    # Each message becomes its own concurrent turn: chat freely
+                    # while a big job runs. Events are tagged with a stream id
+                    # so replies render as separate bubbles in order.
+                    turn = asyncio.create_task(self.handle_user_text(text))
+                    self._turns.add(turn)
+                    turn.add_done_callback(self._turns.discard)
 
                 elif kind == "confirm_response":
                     fut = self.pending.get(msg.get("id"))
@@ -206,8 +201,8 @@ class Client:
             print(f"[ws] error: {exc}")
         finally:
             metrics_task.cancel()
-            if self.task and not self.task.done():
-                self.task.cancel()
+            for turn in list(self._turns):
+                turn.cancel()
             clients.discard(self)
 
 

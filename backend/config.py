@@ -68,9 +68,16 @@ CONFIRM_RISKY = _bool("JARVIS_CONFIRM_RISKY", True)
 SHELL_TIMEOUT = int(_str("JARVIS_SHELL_TIMEOUT", "30"))
 MAX_TOOL_STEPS = int(_str("JARVIS_MAX_TOOL_STEPS", "32"))
 # How long a tool may run inline before it drops to the background and JARVIS
-# replies "running in the background, I'll report back". Keep above the slowest
-# fast tool (web_search) so snappy actions still feel instant.
-SYNC_TOOL_BUDGET = float(_str("JARVIS_SYNC_BUDGET", "6"))
+# replies "running in the background, I'll report back". Known-slow tools
+# (netsec scans, captures, cracks, raw shell, risky actions) skip the race and
+# background instantly, so the ack is always sub-second.
+SYNC_TOOL_BUDGET = float(_str("JARVIS_SYNC_BUDGET", "2.5"))
+# How many user messages may be processed at the same time (true parallel
+# conversations: ask a question while a big job is still running).
+MAX_PARALLEL_TURNS = int(_str("JARVIS_MAX_PARALLEL_TURNS", "4"))
+# How many tools inside one breath ("scan and port scan and status") run at
+# the same time instead of one after another.
+MAX_PARALLEL_TOOLS = int(_str("JARVIS_MAX_PARALLEL_TOOLS", "4"))
 HISTORY_MESSAGES = int(_str("JARVIS_HISTORY_MESSAGES", "24"))
 METRICS_INTERVAL = float(_str("JARVIS_METRICS_INTERVAL", "2.0"))
 
