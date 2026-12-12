@@ -124,493 +124,129 @@ const state = {
 };
 
 /* ════════════════════════════════════════════════════════════════════════
-   HOLOGRAPHIC ORB — WebGL, zero dependencies, 2D fallback
+   COLOR HELPERS
    ════════════════════════════════════════════════════════════════════════ */
-
-function rgbaFromHex(hex) {
-  const h = hex.replace('#', '');
-  const n = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16);
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
-}
 
 function currentAccent() {
   return getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#3fe0cf';
 }
 
-/* A canvas can only ever have one context type. If WebGL is unavailable or its
-   programs fail, swap in a clean canvas so the 2D fallback can take it over. */
-function swapCanvas(canvas) {
-  const fresh = document.createElement('canvas');
-  for (const attr of Array.from(canvas.attributes)) {
-    fresh.setAttribute(attr.name, attr.value);
-  }
-  canvas.replaceWith(fresh);
-  return fresh;
+function currentAccent2() {
+  return getComputedStyle(document.documentElement).getPropertyValue('--accent2').trim() || '#7aa2ff';
 }
 
-function createOrb(canvas) {
-  const gl = canvas.getContext('webgl', {
-    alpha: true, antialias: true, premultipliedAlpha: true,
-    powerPreference: 'low-power',
-  }) || canvas.getContext('experimental-webgl', { alpha: true, antialias: true });
+function mixHex(a, b, t) {
+  const norm = (hex) => {
+    const h = String(hex || '').trim().replace('#', '');
+    if (h.length === 3) return h.split('').map((c) => c + c).join('');
+    return /^[0-9a-f]{6}$/i.test(h) ? h : '000000';
+  };
+  const pa = parseInt(norm(a), 16);
+  const pb = parseInt(norm(b), 16);
+  const k = clamp(t, 0, 1);
+  const mix = (shift) => Math.round(((pa >> shift) & 255) * (1 - k) + ((pb >> shift) & 255) * k);
+  const n = (mix(16) << 16) | (mix(8) << 8) | mix(0);
+  return '#' + n.toString(16).padStart(6, '0');
+}
 
-  if (!gl) return createFallbackOrb(swapCanvas(canvas));
+/* ════════════════════════════════════════════════════════════════════════
+   HOLOGRAPHIC ORB
+   Powered by aura-fx (https://github.com/stas4000/aura-fx, MIT) — the
+   vendored WebGL2 shader orb. It keeps one shared GL context and blits into
+   the element's own canvas. If WebGL2 is unavailable we fall back to the
+   hand-drawn 2D hologram below.
+   ════════════════════════════════════════════════════════════════════════ */
 
-  /* ---- shaders ---- */
+const ORB_EFFECT = 'plasma-orb';
 
-  const vsSphere = `
-    attribute vec3 aPos;
-    attribute vec3 aNor;
-    uniform mat4 uProj, uView, uModel;
-    uniform mediump float uTime, uEnergy;
-    varying vec3 vNor, vPos;
-    varying float vWave;
+function createOrb(host) {
+  const aura = window.Aura;
+  const webgl2 = !!(aura && typeof aura.webgl2Supported === 'function' && aura.webgl2Supported());
 
-    float wobble(vec3 p) {
-      return sin(p.x * 4.1 + uTime * 0.9) *
-             sin(p.y * 5.3 - uTime * 0.7) *
-             sin(p.z * 4.7 + uTime * 0.55);
-    }
-
-    void main() {
-      vec3 n = normalize(aNor);
-      float w = wobble(n) * (0.028 + uEnergy * 0.075);
-      vec3 pos = aPos + n * w;
-      vWave = w;
-      vec4 wp = uModel * vec4(pos, 1.0);
-      vPos = wp.xyz;
-      vNor = normalize(mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * n);
-      gl_Position = uProj * uView * wp;
-    }`;
-
-  const fsSphere = `
-    precision mediump float;
-    uniform vec3 uColorA, uColorB, uCam;
-    uniform float uTime, uEnergy, uWarn;
-    varying vec3 vNor, vPos;
-    varying float vWave;
-
-    void main() {
-      vec3 N = normalize(vNor);
-      vec3 V = normalize(uCam - vPos);
-      float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.15);
-
-      float scan = sin((vPos.y * 34.0) - uTime * 1.9) * 0.5 + 0.5;
-      scan = smoothstep(0.55, 1.0, scan);
-
-      vec3 col = mix(uColorB, uColorA, clamp(fres * 1.15, 0.0, 1.0));
-      col += uColorA * scan * 0.10;
-      col += uColorA * uEnergy * 0.10;
-      col += vec3(0.55, 0.68, 0.72) * uWarn * fres * 0.25;
-
-      float alpha = clamp(fres * 0.62 + 0.045 + uEnergy * 0.05, 0.0, 0.92);
-      gl_FragColor = vec4(col, alpha);
-    }`;
-
-  const vsPoints = `
-    attribute vec3 aPos;
-    attribute float aSeed;
-    uniform mat4 uProj, uView, uModel;
-    uniform float uTime, uEnergy, uDpr;
-    varying float vAlpha;
-
-    void main() {
-      vec3 p = aPos;
-      float c = cos(uTime * 0.06), s = sin(uTime * 0.06);
-      p.xz = mat2(c, -s, s, c) * p.xz;
-
-      float seed = aSeed * 6.28318;
-      p += normalize(p) * sin(uTime * 1.25 + seed * 9.0) * (0.008 + uEnergy * 0.028);
-
-      vec4 wp = uModel * vec4(p, 1.0);
-      vec4 vp = uView * wp;
-      gl_Position = uProj * vp;
-      gl_PointSize = (1.1 + aSeed * 2.4) * uDpr * (2.4 / max(1.2, -vp.z));
-      vAlpha = 0.18 + aSeed * 0.7;
-    }`;
-
-  const fsPoints = `
-    precision mediump float;
-    uniform vec3 uColor;
-    uniform float uWarn;
-    varying float vAlpha;
-
-    void main() {
-      vec2 d = gl_PointCoord - vec2(0.5);
-      float r = length(d);
-      if (r > 0.5) discard;
-      float glow = smoothstep(0.5, 0.0, r);
-      vec3 col = mix(uColor, vec3(1.0, 0.72, 0.32), uWarn * 0.8);
-      gl_FragColor = vec4(col, glow * vAlpha);
-    }`;
-
-  const vsLines = `
-    attribute vec3 aPos;
-    uniform mat4 uProj, uView, uModel;
-    void main() {
-      gl_Position = uProj * uView * uModel * vec4(aPos, 1.0);
-    }`;
-
-  const fsLines = `
-    precision mediump float;
-    uniform vec3 uColor;
-    uniform float uOpacity, uWarn;
-    void main() {
-      vec3 col = mix(uColor, vec3(1.0, 0.72, 0.32), uWarn * 0.85);
-      gl_FragColor = vec4(col, uOpacity);
-    }`;
-
-  function compile(type, source) {
-    const shader = gl.createShader(type);
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      console.warn('shader:', gl.getShaderInfoLog(shader));
-      gl.deleteShader(shader);
-      return null;
-    }
-    return shader;
+  if (!webgl2) {
+    const canvas = document.createElement('canvas');
+    canvas.id = host.id;
+    canvas.setAttribute('aria-hidden', 'true');
+    host.replaceWith(canvas);
+    return createFallbackOrb(canvas);
   }
 
-  function program(vs, fs) {
-    const v = compile(gl.VERTEX_SHADER, vs);
-    const f = compile(gl.FRAGMENT_SHADER, fs);
-    if (!v || !f) return null;
-    const p = gl.createProgram();
-    gl.attachShader(p, v);
-    gl.attachShader(p, f);
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-      console.warn('program:', gl.getProgramInfoLog(p));
-      return null;
-    }
-    return p;
-  }
-
-  const pSphere = program(vsSphere, fsSphere);
-  const pPoints = program(vsPoints, fsPoints);
-  const pLines = program(vsLines, fsLines);
-  if (!pSphere || !pPoints || !pLines) return createFallbackOrb(swapCanvas(canvas));
-
+  host.setAttribute('effect', ORB_EFFECT);
+  host.setAttribute('seed', '3');
+  host.setAttribute('speed', '1');
   window.__jarvisOrbMode = 'webgl';
 
-  /* ---- geometry ---- */
-
-  function buildSphere(segments = 56, rings = 28) {
-    const pos = [], nor = [], idx = [];
-    for (let y = 0; y <= rings; y++) {
-      const phi = (y / rings) * Math.PI;
-      for (let x = 0; x <= segments; x++) {
-        const theta = (x / segments) * Math.PI * 2;
-        const nx = Math.sin(phi) * Math.cos(theta);
-        const ny = Math.cos(phi);
-        const nz = Math.sin(phi) * Math.sin(theta);
-        pos.push(nx, ny, nz);
-        nor.push(nx, ny, nz);
-      }
-    }
-    for (let y = 0; y < rings; y++) {
-      for (let x = 0; x < segments; x++) {
-        const a = y * (segments + 1) + x;
-        const b = a + segments + 1;
-        idx.push(a, b, a + 1, b, b + 1, a + 1);
-      }
-    }
-    return { pos: new Float32Array(pos), nor: new Float32Array(nor), idx: new Uint16Array(idx) };
+  function applyPalette() {
+    const accent = currentAccent();
+    const accent2 = currentAccent2();
+    host.setAttribute('color', accent);
+    host.setAttribute('color2', accent2);
+    host.setAttribute('color3', mixHex(accent, '#0b2740', 0.62));
   }
+  applyPalette();
 
-  const sphere = buildSphere();
-  const spherePosBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, spherePosBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, sphere.pos, gl.STATIC_DRAW);
-  const sphereNorBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, sphereNorBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, sphere.nor, gl.STATIC_DRAW);
-  const sphereIdxBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sphereIdxBuf);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, sphere.idx, gl.STATIC_DRAW);
-
-  // Point cloud
-  const POINTS = 1500;
-  const pPos = new Float32Array(POINTS * 3);
-  const pSeed = new Float32Array(POINTS);
-  const golden = Math.PI * (3 - Math.sqrt(5));
-  for (let i = 0; i < POINTS; i++) {
-    const y = 1 - (i / (POINTS - 1)) * 2;
-    const r = Math.sqrt(Math.max(0, 1 - y * y));
-    const theta = golden * i;
-    const shell = 1.015 + Math.random() * 0.24;
-    pPos[i * 3] = Math.cos(theta) * r * shell;
-    pPos[i * 3 + 1] = y * shell;
-    pPos[i * 3 + 2] = Math.sin(theta) * r * shell;
-    pSeed[i] = Math.random();
-  }
-  const pointsPosBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, pointsPosBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, pPos, gl.STATIC_DRAW);
-  const pointsSeedBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, pointsSeedBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, pSeed, gl.STATIC_DRAW);
-
-  // Three orbit rings
-  function ringVertices(radius, segs, rotX, rotY, rotZ) {
-    const verts = [];
-    const cx = Math.cos(rotX), sx = Math.sin(rotX);
-    const cy = Math.cos(rotY), sy = Math.sin(rotY);
-    const cz = Math.cos(rotZ), sz = Math.sin(rotZ);
-    const project = (x, y, z) => {
-      // rotZ
-      let x1 = x * cz - y * sz, y1 = x * sz + y * cz, z1 = z;
-      // rotY
-      let x2 = x1 * cy + z1 * sy, z2 = -x1 * sy + z1 * cy;
-      // rotX
-      let y3 = y1 * cx - z2 * sx, z3 = y1 * sx + z2 * cx;
-      return [x2, y3, z3];
-    };
-    for (let i = 0; i < segs; i++) {
-      const a = (i / segs) * Math.PI * 2;
-      const b = ((i + 1) / segs) * Math.PI * 2;
-      verts.push(...project(Math.cos(a) * radius, 0, Math.sin(a) * radius));
-      verts.push(...project(Math.cos(b) * radius, 0, Math.sin(b) * radius));
-    }
-    return new Float32Array(verts);
-  }
-
-  const ringBufs = [
-    ringVertices(1.30, 128, 0.0, 0.0, 0.0),
-    ringVertices(1.36, 128, 1.12, 0.0, 0.22),
-    ringVertices(1.42, 128, 0.42, 0.9, 1.05),
-  ].map((data) => {
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-    return { buf, count: data.length / 3 };
-  });
-
-  /* ---- uniforms ---- */
-
-  const uSphere = {
-    proj: gl.getUniformLocation(pSphere, 'uProj'),
-    view: gl.getUniformLocation(pSphere, 'uView'),
-    model: gl.getUniformLocation(pSphere, 'uModel'),
-    time: gl.getUniformLocation(pSphere, 'uTime'),
-    energy: gl.getUniformLocation(pSphere, 'uEnergy'),
-    colorA: gl.getUniformLocation(pSphere, 'uColorA'),
-    colorB: gl.getUniformLocation(pSphere, 'uColorB'),
-    cam: gl.getUniformLocation(pSphere, 'uCam'),
-    warn: gl.getUniformLocation(pSphere, 'uWarn'),
-  };
-  const uPoints = {
-    proj: gl.getUniformLocation(pPoints, 'uProj'),
-    view: gl.getUniformLocation(pPoints, 'uView'),
-    model: gl.getUniformLocation(pPoints, 'uModel'),
-    time: gl.getUniformLocation(pPoints, 'uTime'),
-    energy: gl.getUniformLocation(pPoints, 'uEnergy'),
-    dpr: gl.getUniformLocation(pPoints, 'uDpr'),
-    color: gl.getUniformLocation(pPoints, 'uColor'),
-    warn: gl.getUniformLocation(pPoints, 'uWarn'),
-  };
-  const uLines = {
-    proj: gl.getUniformLocation(pLines, 'uProj'),
-    view: gl.getUniformLocation(pLines, 'uView'),
-    model: gl.getUniformLocation(pLines, 'uModel'),
-    color: gl.getUniformLocation(pLines, 'uColor'),
-    opacity: gl.getUniformLocation(pLines, 'uOpacity'),
-    warn: gl.getUniformLocation(pLines, 'uWarn'),
-  };
-
-  /* ---- matrices ---- */
-
-  function multiply(a, b) {
-    const o = new Float32Array(16);
-    for (let c = 0; c < 4; c++) {
-      for (let r = 0; r < 4; r++) {
-        o[c * 4 + r] =
-          a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] +
-          a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
-      }
-    }
-    return o;
-  }
-  function perspective(fovy, aspect, near, far) {
-    const f = 1 / Math.tan(fovy / 2);
-    const nf = 1 / (near - far);
-    return new Float32Array([
-      f / aspect, 0, 0, 0,
-      0, f, 0, 0,
-      0, 0, (far + near) * nf, -1,
-      0, 0, 2 * far * near * nf, 0,
-    ]);
-  }
-  function rotY(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]); }
-  function rotX(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]); }
-  function scale(s) { return new Float32Array([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1]); }
-  function lookAt(eye, center, up) {
-    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    const norm = (v) => { const l = Math.hypot(...v) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
-    const z = norm(sub(eye, center));
-    const x = norm(cross(up, z));
-    const y = cross(z, x);
-    return new Float32Array([
-      x[0], y[0], z[0], 0,
-      x[1], y[1], z[1], 0,
-      x[2], y[2], z[2], 0,
-      -dot(x, eye), -dot(y, eye), -dot(z, eye), 1,
-    ]);
-  }
-
-  /* ---- color + pointer ---- */
-
-  let accent = rgbaFromHex(currentAccent());
-  let pointerX = 0, pointerY = 0, smoothX = 0, smoothY = 0;
-  let energy = 0, warnLevel = 0;
-
-  window.addEventListener('pointermove', (e) => {
-    pointerX = (e.clientX / window.innerWidth) * 2 - 1;
-    pointerY = (e.clientY / window.innerHeight) * 2 - 1;
-  }, { passive: true });
-
-  function getEnergy() {
-    switch (state.aiState) {
-      case 'LISTENING': return 0.28 + micLevel * 0.9;
-      case 'THINKING': return 0.55 + Math.sin(performance.now() / 130) * 0.18;
-      case 'PROCESSING': return 0.62 + Math.sin(performance.now() / 220) * 0.1;
-      case 'SPEAKING': return 0.45 + Math.sin(performance.now() / 95) * 0.22;
-      case 'WARNING': return 0.7 + Math.sin(performance.now() / 300) * 0.2;
-      default: return 0.10 + Math.sin(performance.now() / 1400) * 0.05;
-    }
-  }
-
-  let width = 0, height = 0, dpr = 1;
-
-  function resize() {
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.round(window.innerWidth * dpr);
-    const h = Math.round(window.innerHeight * dpr);
-    if (w === width && h === height) return;
-    width = canvas.width = w;
-    height = canvas.height = h;
-    gl.viewport(0, 0, width, height);
-  }
-
-  const camera = [0, 0, 4.45];
+  let intensity = 0.8;
+  let burst = 0;
+  let reduced = false;
   let last = performance.now();
 
+  function targetIntensity() {
+    switch (state.aiState) {
+      case 'LISTENING': return 0.95 + micLevel * 0.85;
+      case 'THINKING': return 1.28;
+      case 'PROCESSING': return 1.18;
+      case 'SPEAKING': return 1.10;
+      case 'WARNING': return 1.42;
+      default: return 0.80;
+    }
+  }
+
   function frame(now) {
-    const dt = Math.min(0.05, (now - last) / 1000);
+    const dt = Math.min(0.05, (now - last) / 1000) || 0.016;
     last = now;
-    resize();
 
-    smoothX += (pointerX - smoothX) * Math.min(1, dt * 3);
-    smoothY += (pointerY - smoothY) * Math.min(1, dt * 3);
+    const isReduced = document.body.classList.contains('reduced-motion')
+      || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (isReduced !== reduced) {
+      reduced = isReduced;
+      if (reduced) host.setAttribute('paused', '');
+      else host.removeAttribute('paused');
+    }
 
-    const targetEnergy = clamp(getEnergy(), 0, 1.6);
-    energy += (targetEnergy - energy) * Math.min(1, dt * 4);
-    const targetWarn = state.aiState === 'WARNING' ? 1 : 0;
-    warnLevel += (targetWarn - warnLevel) * Math.min(1, dt * 5);
-
-    const t = now / 1000;
-    const pulse = 1 + Math.sin(t * 1.6) * 0.008 + energy * 0.035;
-    const model = multiply(
-      multiply(rotY(t * 0.11 + smoothX * 0.35), rotX(-smoothY * 0.22 + Math.sin(t * 0.23) * 0.03)),
-      scale(pulse)
-    );
-
-    const proj = perspective(0.92, width / height, 0.1, 100);
-    const view = lookAt(camera, [0, 0, 0], [0, 1, 0]);
-
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-
-    /* sphere */
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.useProgram(pSphere);
-    gl.uniformMatrix4fv(uSphere.proj, false, proj);
-    gl.uniformMatrix4fv(uSphere.view, false, view);
-    gl.uniformMatrix4fv(uSphere.model, false, model);
-    gl.uniform1f(uSphere.time, t);
-    gl.uniform1f(uSphere.energy, energy);
-    gl.uniform1f(uSphere.warn, warnLevel);
-    gl.uniform3f(uSphere.colorA, accent[0], accent[1], accent[2]);
-    gl.uniform3f(uSphere.colorB, accent[0] * 0.35 + 0.02, accent[1] * 0.55 + 0.05, accent[2] * 0.75 + 0.08);
-    gl.uniform3f(uSphere.cam, camera[0], camera[1], camera[2]);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, spherePosBuf);
-    const aPos = gl.getAttribLocation(pSphere, 'aPos');
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, sphereNorBuf);
-    const aNor = gl.getAttribLocation(pSphere, 'aNor');
-    gl.enableVertexAttribArray(aNor);
-    gl.vertexAttribPointer(aNor, 3, gl.FLOAT, false, 0, 0);
-
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sphereIdxBuf);
-    gl.drawElements(gl.TRIANGLES, sphere.idx.length, gl.UNSIGNED_SHORT, 0);
-    gl.disableVertexAttribArray(aPos);
-    gl.disableVertexAttribArray(aNor);
-
-    /* rings */
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-    gl.useProgram(pLines);
-    gl.uniformMatrix4fv(uLines.proj, false, proj);
-    gl.uniformMatrix4fv(uLines.view, false, view);
-    gl.uniformMatrix4fv(uLines.model, false, model);
-    gl.uniform3f(uLines.color, accent[0], accent[1], accent[2]);
-    gl.uniform1f(uLines.warn, warnLevel);
-    const lPos = gl.getAttribLocation(pLines, 'aPos');
-    gl.enableVertexAttribArray(lPos);
-    ringBufs.forEach((ring, i) => {
-      gl.uniform1f(uLines.opacity, 0.10 + i * 0.035 + energy * 0.06);
-      gl.bindBuffer(gl.ARRAY_BUFFER, ring.buf);
-      gl.vertexAttribPointer(lPos, 3, gl.FLOAT, false, 0, 0);
-      gl.drawArrays(gl.LINES, 0, ring.count);
-    });
-    gl.disableVertexAttribArray(lPos);
-
-    /* point cloud */
-    gl.useProgram(pPoints);
-    gl.uniformMatrix4fv(uPoints.proj, false, proj);
-    gl.uniformMatrix4fv(uPoints.view, false, view);
-    gl.uniformMatrix4fv(uPoints.model, false, model);
-    gl.uniform1f(uPoints.time, t);
-    gl.uniform1f(uPoints.energy, energy);
-    gl.uniform1f(uPoints.dpr, dpr);
-    gl.uniform1f(uPoints.warn, warnLevel);
-    gl.uniform3f(uPoints.color, accent[0], accent[1], accent[2]);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, pointsPosBuf);
-    const pPosLoc = gl.getAttribLocation(pPoints, 'aPos');
-    gl.enableVertexAttribArray(pPosLoc);
-    gl.vertexAttribPointer(pPosLoc, 3, gl.FLOAT, false, 0, 0);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, pointsSeedBuf);
-    const pSeedLoc = gl.getAttribLocation(pPoints, 'aSeed');
-    gl.enableVertexAttribArray(pSeedLoc);
-    gl.vertexAttribPointer(pSeedLoc, 1, gl.FLOAT, false, 0, 0);
-
-    gl.drawArrays(gl.POINTS, 0, POINTS);
-    gl.disableVertexAttribArray(pPosLoc);
-    gl.disableVertexAttribArray(pSeedLoc);
+    burst = Math.max(0, burst - dt * 1.7);
+    const target = targetIntensity() + burst;
+    intensity += (target - intensity) * Math.min(1, dt * 4.4);
+    host.update({ intensity: Math.round(intensity * 1000) / 1000 });
 
     requestAnimationFrame(frame);
   }
-
   requestAnimationFrame(frame);
 
+  // The host ignores pointer input so it never blocks the interface, but the
+  // shader still gets a feed for its parallax.
+  let entered = false;
+  window.addEventListener('pointermove', (event) => {
+    if (!entered) {
+      entered = true;
+      host.dispatchEvent(new PointerEvent('pointerenter'));
+    }
+    host.dispatchEvent(new PointerEvent('pointermove', {
+      clientX: event.clientX,
+      clientY: event.clientY,
+    }));
+  }, { passive: true });
+
   return {
-    setAccent(hex) { accent = rgbaFromHex(hex); },
-    dispose() { /* single instance for the page lifetime */ },
+    setAccent() { applyPalette(); },
+    pulse(strength = 1) { burst = Math.min(1.3, burst + strength * 0.55); },
+    dispose() { /* lives for the page lifetime */ },
   };
 }
 
 function createFallbackOrb(canvas) {
   const ctx = canvas.getContext('2d');
   window.__jarvisOrbMode = ctx ? '2d' : 'none';
-  if (!ctx) return { setAccent() { /* no drawing surface available */ } };
+  if (!ctx) return { setAccent() { /* no drawing surface available */ }, pulse() {} };
 
   let accent = currentAccent();
   let dpr = 1, w = 0, h = 0;
@@ -618,8 +254,14 @@ function createFallbackOrb(canvas) {
 
   function resize() {
     dpr = Math.min(2, window.devicePixelRatio || 1);
-    w = canvas.width = Math.round(window.innerWidth * dpr);
-    h = canvas.height = Math.round(window.innerHeight * dpr);
+    const rect = canvas.getBoundingClientRect();
+    const cw = rect.width || window.innerWidth;
+    const ch = rect.height || window.innerHeight;
+    const nw = Math.max(2, Math.round(cw * dpr));
+    const nh = Math.max(2, Math.round(ch * dpr));
+    if (nw === w && nh === h) return;
+    w = canvas.width = nw;
+    h = canvas.height = nh;
   }
 
   function frame(t) {
@@ -627,7 +269,7 @@ function createFallbackOrb(canvas) {
     const target = state.aiState === 'LISTENING' ? 0.4 + micLevel * 0.7 : state.aiState === 'IDLE' ? 0.12 : 0.55;
     energy += (target - energy) * 0.05;
     ctx.clearRect(0, 0, w, h);
-    const cx = w / 2, cy = h * 0.44, r = Math.min(w, h) * (0.20 + energy * 0.012);
+    const cx = w / 2, cy = h / 2, r = Math.min(w, h) * (0.28 + energy * 0.014);
     const time = t / 1000;
 
     const glow = ctx.createRadialGradient(cx, cy, r * 0.2, cx, cy, r * 1.55);
@@ -658,7 +300,7 @@ function createFallbackOrb(canvas) {
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
-  return { setAccent(hex) { accent = hex; } };
+  return { setAccent(hex) { accent = hex; }, pulse() {} };
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1188,6 +830,7 @@ function handleMessage(message) {
       if (text) {
         addLog('ai', text);
         speak(text);
+        orb?.pulse(0.7);
       }
       break;
     }
@@ -1197,10 +840,12 @@ function handleMessage(message) {
       setBusy(true);
       addToolChip(message.name || 'tool', message.args || {});
       addLog('info', `→ ${message.name}`);
+      orb?.pulse(0.9);
       break;
 
     case 'tool_result':
       finishToolChip(message.name || '', message.result || '');
+      orb?.pulse(0.4);
       break;
 
     case 'log':
@@ -1213,6 +858,7 @@ function handleMessage(message) {
 
     case 'confirm_request':
       openConfirm(message);
+      orb?.pulse(1.25);
       break;
 
     case 'notification':
@@ -1299,6 +945,7 @@ function applyState(next) {
   let name = String(next || 'IDLE').toUpperCase();
   if (name === 'IDLE' && ttsSpeaking) name = 'SPEAKING';
   state.aiState = name;
+  document.body.dataset.aiState = name;
   const [label, sub] = STATE_COPY[name] || STATE_COPY.IDLE;
   const labelEl = $('#state-label');
   const subEl = $('#state-sub');
@@ -1324,6 +971,7 @@ function setBusy(busy) {
   state.busy = busy;
   const indicator = $('#busy-indicator');
   if (indicator) indicator.hidden = !busy;
+  $('#composer')?.classList.toggle('working', busy);
   const send = $('#send');
   if (send) send.disabled = false;
 }
@@ -1402,6 +1050,7 @@ function openPanel(name) {
   $('#panel-eyebrow').textContent = panel.eyebrow;
   $('#panel-title').textContent = panel.title;
   $('#panel').classList.add('open');
+  document.body.classList.add('panel-open');
   $('#panel').setAttribute('aria-hidden', 'false');
   $$('.rail button').forEach((b) => b.classList.toggle('active', b.dataset.panel === name));
   panel.render();
@@ -1411,6 +1060,7 @@ function openPanel(name) {
 
 function closePanel() {
   state.panelOpen = null;
+  document.body.classList.remove('panel-open');
   $('#panel')?.classList.remove('open');
   $('#panel')?.setAttribute('aria-hidden', 'true');
   $$('.rail button').forEach((b) => b.classList.remove('active'));
@@ -2122,6 +1772,7 @@ function init() {
   $('#btn-mute')?.addEventListener('click', toggleMute);
   $('#btn-palette-top')?.addEventListener('click', openPalette);
   $('#panel-close')?.addEventListener('click', closePanel);
+  $('#scrim')?.addEventListener('click', closePanel);
 
   $$('.rail button').forEach((button) => {
     button.addEventListener('click', () => togglePanel(button.dataset.panel));

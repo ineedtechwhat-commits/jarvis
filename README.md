@@ -153,7 +153,8 @@ jarvis/
 ├── app/
 │   ├── index.html         the interface: orb stage, chat dock, rail, palette
 │   ├── app.css            themes, layout, panels
-│   └── app.js             WebGL orb, WS client, voice in/out, panels, palette
+│   ├── app.js             orb adapter, WS client, voice in/out, panels, palette
+│   └── vendor/aura.min.js WebGL shader orb (aura-fx, MIT)
 ├── backend/
 │   ├── main.py            FastAPI, WebSocket, metrics, STT endpoint
 │   ├── llm.py             agent loop + offline intent router
@@ -164,17 +165,28 @@ jarvis/
 └── data/jarvis.db         created on first run
 ```
 
-The interface has no build step and no frontend dependencies. The orb is hand-written
-WebGL with a 2D fallback; fonts are loaded from a CDN with a system fallback.
+The interface has no build step and no frontend dependencies to install: the orb is the
+vendored [aura-fx](https://github.com/stas4000/aura-fx) WebGL shader component
+(`app/vendor/aura.min.js`, MIT — see `aura.LICENSE`), driven by a small adapter in
+`app/app.js` that retargets its palette to the active accent theme and reacts to the
+assistant's state. If WebGL2 is unavailable it falls back to a hand-drawn 2D hologram.
+Fonts load from a CDN with a system fallback.
 
 ## Customizing
 
 - **Name / address** — `JARVIS_NAME`, `JARVIS_USER_NAME` in `.env`.
 - **Personality** — edit the system prompt in `backend/llm.py`.
 - **Voice** — `pickVoice()` in `app/app.js` lists preferred voices; rate/pitch are in settings.
-- **Look** — accent themes in `app/app.css` (`[data-accent]`) and the orb in `app/app.js`.
+- **Look** — accent themes in `app/app.css` (`[data-accent]`); the orb's effect lives in
+  `ORB_EFFECT` in `app/app.js` (any aura-fx effect id works — e.g. `plasma-orb`,
+  `neural-orb`, `liquid-orb`, `voice-orb`).
 - **New tool** — add a handler in `backend/tools.py`, register it in `TOOLS`, add a
   schema to `TOOL_SPECS`. That's it; the agent can use it immediately.
+
+## Credits
+
+- Orb: [aura-fx](https://github.com/stas4000/aura-fx) by stas4000 (MIT), vendored in
+  `app/vendor/` with its license next to it.
 
 ## Notes / limits
 
