@@ -1305,7 +1305,7 @@ function renderSettings() {
     `<div class="section">
       <div class="section-title">voice</div>
       <div class="setting">
-        <div><div class="label">Spoken replies</div><div class="desc">Piper neural voice, synthesized on this machine (browser voices as fallback).</div></div>
+        <div><div class="label">Spoken replies</div><div class="desc">${state.cfg?.tts_engine === 'fish' ? 'Fish Audio neural voice (cloud) — local Piper voice as fallback.' : 'Piper neural voice, synthesized on this machine (browser voices as fallback).'}</div></div>
         <button class="switch ${ttsEnabled ? 'on' : ''}" id="sw-tts" aria-pressed="${ttsEnabled}"></button>
       </div>
       <div class="setting">

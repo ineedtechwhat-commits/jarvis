@@ -85,8 +85,19 @@ METRICS_INTERVAL = float(_str("JARVIS_METRICS_INTERVAL", "2.0"))
 STT_MODEL = _str("JARVIS_STT_MODEL", "base.en")
 STT_ENABLED = _bool("JARVIS_STT_ENABLED", True)
 
-# --- Speech synthesis (Piper, fully local) ----------------------------------
-# Voice name or path: a .onnx file, or a model name inside backend/voice/.
+# --- Speech synthesis -------------------------------------------------------
+# Engine order: Fish Audio (cloud, natural — if FISH_API_KEY is set) →
+# Piper (local fallback, always available).
+#   FISH_MODEL: s1 (fastest/cheapest), s2.1-pro, s3-pro (best),
+#               s3-pro-free (free developer tier).
+#   FISH_REFERENCE_ID: a voice model id from https://fish.audio/explore —
+#               leave empty for Fish's default voice.
+FISH_API_KEY = _str("FISH_API_KEY", "")
+FISH_MODEL = _str("FISH_MODEL", "s1")
+FISH_REFERENCE_ID = _str("FISH_REFERENCE_ID", "")
+FISH_LATENCY = _str("FISH_LATENCY", "balanced")
+
+# Piper fallback: voice name or path (a .onnx file, or a model in backend/voice/).
 TTS_VOICE = _str("JARVIS_TTS_VOICE", "en_GB-alan-medium")
 
 # Optional SearXNG instance for richer web search, e.g. http://127.0.0.1:8888
@@ -107,4 +118,5 @@ def public_config() -> dict:
         "llm_configured": llm_configured(),
         "llm_model": LLM_MODEL if llm_configured() else "",
         "stt_enabled": STT_ENABLED,
+        "tts_engine": "fish" if FISH_API_KEY else "piper",
     }

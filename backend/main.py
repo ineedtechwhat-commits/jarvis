@@ -306,13 +306,28 @@ async def _tts_serve(text: str):
 
     if not text.strip():
         return JSONResponse({"error": "text is required"}, status_code=400)
-    wav = await asyncio.to_thread(tts_mod.speak_wav, text, 1.0)
-    if wav is None:
+    # Fish Audio first (natural cloud voice) when a key is set; Piper local
+    # otherwise and as fallback (bad key, no credits, network trouble).
+    audio = None
+    mime = "audio/wav"
+    engine = "piper"
+    if tts_mod.fish_available():
+        got = await tts_mod.speak_fish(text)
+        if got:
+            audio, mime = got
+            engine = "fish"
+    if audio is None:
+        audio = await asyncio.to_thread(tts_mod.speak_wav, text, 1.0)
+    if audio is None:
         return JSONResponse({"error": "tts unavailable"}, status_code=503)
     return Response(
-        content=wav,
-        media_type="audio/wav",
-        headers={"Cache-Control": "no-store", "X-Tts-Warm": "1" if _tts_warm else "0"},
+        content=audio,
+        media_type=mime,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Tts-Engine": engine,
+            "X-Tts-Warm": "1" if _tts_warm else "0",
+        },
     )
 
 

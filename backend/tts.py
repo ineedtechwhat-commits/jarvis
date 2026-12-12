@@ -1,8 +1,11 @@
-"""Server-side neural TTS (Piper). Fully local, no cloud, no keys.
+"""Server-side neural TTS.
 
-The voice model lives in backend/voice/ (gitignored — download on first run).
-Loaded lazily once and kept warm; synthesis is CPU-bound so it runs in a
-worker thread to keep the event loop snappy.
+Engine order:
+1. Fish Audio (https://fish.audio) — cloud, very natural, used when FISH_API_KEY
+   is set in .env. Returns mp3.
+2. Piper — fully local fallback (no keys, no network). The voice model lives in
+   backend/voice/ (gitignored — download on first run). Loaded lazily once and
+   kept warm; synthesis is CPU-bound so it runs in a worker thread.
 """
 
 from __future__ import annotations
@@ -12,6 +15,8 @@ import re
 import threading
 import wave
 from pathlib import Path
+
+import httpx
 
 from . import config
 
@@ -41,6 +46,55 @@ def sanitize(text: str) -> str:
     for pattern, repl in _MD_PATTERNS:
         out = pattern.sub(repl, out)
     return out.strip()
+
+
+# ---------------------------------------------------------------------------
+# Fish Audio (cloud, optional — tried before Piper when a key is configured)
+# ---------------------------------------------------------------------------
+
+def fish_available() -> bool:
+    return bool(config.FISH_API_KEY)
+
+
+async def speak_fish(text: str) -> tuple[bytes, str] | None:
+    """Synthesize via Fish Audio. Returns (audio_bytes, mime), or None so the
+    caller falls back to Piper (bad key, no credits, network, rate limit)."""
+    key = config.FISH_API_KEY
+    clean = sanitize(text)[:1200]
+    if not key or not clean:
+        return None
+    body: dict = {
+        "text": clean,
+        "format": "mp3",
+        "mp3_bitrate": 128,
+        "latency": config.FISH_LATENCY or "balanced",
+        "normalize": True,
+        "chunk_length": 300,
+    }
+    if config.FISH_REFERENCE_ID:
+        body["reference_id"] = config.FISH_REFERENCE_ID
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=4.0)) as client:
+            res = await client.post(
+                "https://api.fish.audio/v1/tts",
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "model": config.FISH_MODEL or "s1",
+                },
+                json=body,
+            )
+        if res.status_code == 200 and res.content:
+            return res.content, "audio/mpeg"
+        detail = ""
+        try:
+            detail = str(res.json().get("message") or "")[:120]
+        except Exception:
+            detail = res.text[:120]
+        print(f"[tts] fish audio failed ({res.status_code}) {detail} — falling back to piper", flush=True)
+    except Exception as exc:
+        print(f"[tts] fish audio unreachable ({exc}) — falling back to piper", flush=True)
+    return None
 
 
 def available() -> bool:
