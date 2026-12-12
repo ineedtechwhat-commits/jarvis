@@ -99,12 +99,11 @@ def _fmt_run(result: dict[str, Any]) -> str:
     err = (result.get("err") or "").strip()
     if result["ok"]:
         return _truncate(out) if out else "done (no output)"
-    parts = [f"exit code {result['code']}"]
-    if out:
-        parts.append(f"stdout: {out}")
-    if err:
-        parts.append(f"stderr: {err}")
-    return _truncate("\n".join(parts))
+    detail = err or out
+    first = detail.splitlines()[0][:160] if detail else ""
+    head = f"🚫 **failed (exit {result['code']})**" + (f" — {first}" if first else "")
+    rest = "\n".join(detail.splitlines()[1:]).strip()
+    return _truncate(head + (f"\n{rest[:600]}" if rest else ""), 1400)
 
 
 def _expand(path: str) -> Path:
@@ -591,10 +590,20 @@ async def tool_netsec(args: dict) -> str:
                     mac = rest.split()[0] if rest.split() else ""
                     vendor = rest.split("(", 1)[1].rstrip(")") if "(" in rest else ""
                     dev_lines[-1] = f"{host}  ({mac}" + (f", {vendor})" if vendor else ")")
-            return _truncate("\n".join(dev_lines)) or "no devices seen"
-        hosts = len([ln for ln in lines
-                     if "Nmap scan report" in ln or re.match(r"^\d+\.\d+\.\d+\.\d+\s", ln)])
-        return f"{hosts} host(s) up on {tgt}:\n" + _truncate("\n".join(lines))
+            if not dev_lines:
+                return f"📡 No devices answered on {tgt}."
+            body = "\n".join(
+                f"- **{d.split()[0]}**" + (f" · {d.split('(', 1)[1].rstrip(')')}" if "(" in d else "")
+                for d in dev_lines
+            )
+            return _truncate(f"📡 **{len(dev_lines)} devices on the network** · target {tgt}\n{body}")
+        hosts = [ln for ln in lines
+                 if "Nmap scan report" in ln or re.match(r"^\d+\.\d+\.\d+\.\d+\s", ln)]
+        if not hosts:
+            return f"📡 No hosts answered on {tgt}."
+        addrs = [re.sub(r"^Nmap scan report for\s*", "", h).strip() for h in hosts]
+        body = "\n".join(f"- **{a}**" for a in addrs)
+        return _truncate(f"📡 **{len(addrs)} hosts up on {tgt}**\n{body}")
 
     if action == "ports":
         if not target:
@@ -602,7 +611,25 @@ async def tool_netsec(args: dict) -> str:
         if not _has("nmap"):
             return "error: nmap is not installed — run: sudo pacman -S nmap"
         res = await _run(["nmap", "-Pn", "-T4", "--top-ports", "100", target], timeout=240)
-        return _fmt_run(res)
+        if not res["ok"]:
+            return _root_hint(res) or _fmt_run(res)
+        out = res["out"] or ""
+        host_blocks = re.split(r"Nmap scan report for\s+", out)[1:]
+        if not host_blocks:
+            return _fmt_run(res)
+        rows: list[str] = []
+        for block in host_blocks:
+            host = block.splitlines()[0].strip()
+            opened = re.findall(
+                r"^(\S+)\s+open\s+(\S+)", block.split("PORT")[1] if "PORT" in block else "",
+                flags=re.M)
+            if opened:
+                svc = ", ".join(f"**{p}** ({s})" for p, s in opened[:12])
+                extra = f" · +{len(opened) - 12} more" if len(opened) > 12 else ""
+                rows.append(f"- **{host}** — {svc}{extra}")
+            else:
+                rows.append(f"- **{host}** — no open ports of the top 100")
+        return _truncate(f"📡 **Port scan — {target}** · top 100\n" + "\n".join(rows))
 
     # -- wifi attack chain (confirmation-gated) -----------------------------
     if action in ("monitor_on", "monitor_off"):
@@ -638,10 +665,11 @@ async def tool_netsec(args: dict) -> str:
             return _fmt_run(res) if not res["ok"] else "capture finished but produced no CSV."
         aps = _parse_airodump_csv(csv_path)
         if not aps:
-            return "capture finished — no access points seen."
-        rows = [f"{a['essid'] or '(hidden)':24} {a['bssid']}  ch{a['ch'] or '?':>3}  "
-                f"{a['pwr'] or '?':>4}dBm  {a['privacy']}" for a in aps]
-        return f"{len(aps)} access point(s) seen (capture in ~/jarvis-captures):\n" + "\n".join(rows[:20])
+            return "📡 Capture finished — no access points seen."
+        rows = [f"- **{a['essid'] or '(hidden)'}** · {a['bssid']} · ch{a['ch'] or '?'} · "
+                f"{a['pwr'] or '?'}dBm · {a['privacy']}" for a in aps]
+        return _truncate(f"📡 **{len(aps)} access point(s) seen** · capture in ~/jarvis-captures\n"
+                         + "\n".join(rows[:20]))
 
     if action == "deauth":
         if not _has("aireplay-ng"):
@@ -703,6 +731,11 @@ async def tool_volume(args: dict) -> str:
     if not _has("wpctl"):
         return "error: wpctl (PipeWire) not available"
     res = await _run(cmd, timeout=5)
+    if res["ok"] and action == "get":
+        m = re.search(r"([\d.]+)", res.get("out") or "")
+        if m:
+            icon = "🎤" if (args.get("device") == "mic") else "🔊"
+            return f"{icon} {round(float(m.group(1)) * 100)}%"
     return _fmt_run(res)
 
 
@@ -739,7 +772,7 @@ async def tool_screenshot(args: dict) -> str:
     if _has("grim"):
         res = await _run(["grim", str(target)], timeout=10)
         if res["ok"] and target.exists():
-            return f"screenshot saved to {target}"
+            return f"📸 saved to {target}"
         return _fmt_run(res)
     if _has("gnome-screenshot"):
         res = await _run(["gnome-screenshot", "-f", str(target)], timeout=10)
@@ -826,7 +859,7 @@ async def tool_system_status(args: dict) -> str:
     try:
         b = psutil.sensors_battery()
         if b:
-            battery = f"{b.percent:.0f}%{' (charging)' if b.power_plugged else ''}"
+            battery = f"{b.percent:.0f}%" + (" ⚡charging" if b.power_plugged else "")
     except Exception:
         pass
     up = time.time() - psutil.boot_time()
@@ -835,30 +868,29 @@ async def tool_system_status(args: dict) -> str:
         (p.info for p in psutil.process_iter(["name", "cpu_percent", "memory_percent"])),
         key=lambda p: p.get("cpu_percent") or 0,
         reverse=True,
-    )[:5]
+    )[:4]
     top_txt = ", ".join(
-        f"{p['name']} {p.get('cpu_percent') or 0:.0f}%cpu/{p.get('memory_percent') or 0:.0f}%mem"
+        f"{p['name']} {p.get('cpu_percent') or 0:.0f}%"
         for p in top if p.get("name")
-    )
+    ) or "quiet"
+    temp_txt = " · ".join(f"{k} {v:.0f}°C" for k, v in temps.items()) or "n/a"
+    gpu_txt = f"{gpu:.0f}%" if gpu is not None else "n/a"
     lines = [
-        f"host: {socket.gethostname()} ({platform.system()} {platform.release()})",
-        f"cpu: {cpu:.0f}% ({os.cpu_count()} cores), load {os.getloadavg()[0]:.2f}",
-        f"memory: {mem.percent:.0f}% of {mem.total/1e9:.1f} GB used ({mem.used/1e9:.1f} GB)",
-        f"swap: {swap.percent:.0f}% of {swap.total/1e9:.1f} GB",
-        f"disk /: {disk.percent:.0f}% of {disk.total/1e9:.0f} GB",
-        f"temperature: {temps}",
-        f"gpu load (iGPU approx): {gpu if gpu is not None else 'n/a'}",
-        f"uptime: {ups}",
+        f"💻 **{socket.gethostname()}** · {platform.system()} {platform.release()} · up {ups}",
+        f"**CPU** {cpu:.0f}% of {os.cpu_count()} cores · load {os.getloadavg()[0]:.2f}",
+        f"**Memory** {mem.percent:.0f}% of {mem.total/1e9:.1f} GB ({mem.used/1e9:.1f} GB)",
+        f"**Swap** {swap.percent:.0f}% · **Disk /** {disk.percent:.0f}% of {disk.total/1e9:.0f} GB",
+        f"**Temp** {temp_txt} · **GPU** {gpu_txt}",
     ]
     if battery:
-        lines.append(f"battery: {battery}")
-    lines.append(f"top processes: {top_txt}")
+        lines.append(f"**Battery** {battery}")
+    lines.append(f"**Hottest:** {top_txt}")
     return "\n".join(lines)
 
 
 async def tool_get_time(args: dict) -> str:
     now = datetime.now().astimezone()
-    return now.strftime("%A %d %B %Y, %H:%M:%S %Z (UTC%z)")
+    return "🕐 " + now.strftime("%A %d %B %Y, %H:%M:%S %Z (UTC%z)")
 
 
 # ---------------------------------------------------------------------------
@@ -874,7 +906,7 @@ async def tool_list_files(args: dict) -> str:
     if not path.exists():
         return f"error: {path} does not exist"
     if path.is_file():
-        return f"{path} ({path.stat().st_size} bytes)"
+        return f"📄 **{path.name}** — {path.stat().st_size:,} bytes ({path})"
     try:
         entries = sorted(path.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
     except PermissionError:
@@ -895,7 +927,9 @@ async def tool_list_files(args: dict) -> str:
         if len(lines) >= 200:
             lines.append("…(listing truncated)")
             break
-    return _truncate("\n".join(lines) or "empty directory")
+    n = len([ln for ln in lines if not ln.startswith("…")])
+    return _truncate(f"📁 **{path}** · {n} entr{'y' if n == 1 else 'ies'}\n" + "\n".join(lines)
+                     or f"📁 {path} is empty")
 
 
 async def tool_read_file(args: dict) -> str:
@@ -926,7 +960,7 @@ async def tool_write_file(args: dict) -> str:
         path.write_text(content)
     except Exception as exc:
         return f"error: {exc}"
-    return f"wrote {len(content)} characters to {path}"
+    return f"📝 Wrote **{len(content):,} characters** to {path}"
 
 
 async def tool_search_files(args: dict) -> str:
@@ -942,9 +976,10 @@ async def tool_search_files(args: dict) -> str:
         )
         if res["ok"] and res["out"].strip():
             lines = res["out"].strip().splitlines()[:limit]
-            return _truncate("\n".join(lines))
+            return _truncate(f"🔍 **{len(lines)} match(es) for '{query}'** under {root}\n"
+                             + "\n".join(f"- {ln}" for ln in lines))
         if res["code"] == 1:
-            return f"no matches for '{query}' under {root}"
+            return f"🔍 No matches for '{query}' under {root}."
         if res["err"]:
             return _fmt_run(res)
     # fallback: filename search
@@ -953,7 +988,7 @@ async def tool_search_files(args: dict) -> str:
         hits.append(str(p))
         if len(hits) >= limit:
             break
-    return _truncate("\n".join(hits) or f"no matches for '{query}'")
+    return _truncate("\n".join(hits) or f"🔍 No matches for '{query}'.")
 
 
 async def tool_move_file(args: dict) -> str:
@@ -966,7 +1001,7 @@ async def tool_move_file(args: dict) -> str:
         shutil.move(str(src), str(dst))
     except Exception as exc:
         return f"error: {exc}"
-    return f"moved {src} → {dst}"
+    return f"📦 Moved **{src.name}** → {dst}"
 
 
 async def tool_delete_file(args: dict) -> str:
@@ -980,7 +1015,7 @@ async def tool_delete_file(args: dict) -> str:
             path.unlink()
     except Exception as exc:
         return f"error: {exc}"
-    return f"deleted {path}"
+    return f"🗑️ Deleted {path}"
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1096,9 @@ async def tool_web_search(args: dict) -> str:
     q = urllib.parse.quote_plus(query)
     parts: list[str] = []
 
+    def clean_title(t: str) -> str:
+        return re.sub(r"[\[\]`*_]", "", str(t or "")).strip()[:120]
+
     # 1) Optional SearXNG instance (full web results when configured)
     if SEARX_URL:
         try:
@@ -1070,7 +1108,10 @@ async def tool_web_search(args: dict) -> str:
             if status == 200:
                 data = json.loads(body)
                 for r in (data.get("results") or [])[:6]:
-                    parts.append(f"- {r.get('title', '')}\n  {r.get('url', '')}\n  {r.get('content', '')[:200]}")
+                    title, url = clean_title(r.get("title")), (r.get("url") or "").strip()
+                    snippet = re.sub(r"\s+", " ", str(r.get("content") or ""))[:200]
+                    if title and url.startswith("http"):
+                        parts.append(f"- **[{title}]({url})**" + (f" — {snippet}" if snippet else ""))
         except Exception:
             pass
 
@@ -1084,13 +1125,14 @@ async def tool_web_search(args: dict) -> str:
             if status == 200:
                 data = json.loads(body)
                 if data.get("AbstractText"):
-                    parts.append(
-                        f"Instant answer: {data['AbstractText']}\n"
-                        f"Source: {data.get('AbstractSource', '')} {data.get('AbstractURL', '')}"
-                    )
+                    src = data.get("AbstractURL", "")
+                    src_link = f" ([{data.get('AbstractSource', 'source')}]({src}))" if src.startswith("http") else ""
+                    parts.append(f"- **{data['AbstractText']}**{src_link}")
                 for topic in (data.get("RelatedTopics") or [])[:5]:
                     if topic.get("Text") and topic.get("FirstURL"):
-                        parts.append(f"- {topic['Text']}\n  {topic['FirstURL']}")
+                        text = re.sub(r"\s+", " ", topic["Text"])[:200]
+                        url = topic["FirstURL"]
+                        parts.append(f"- **[{clean_title(text.split(' - ')[0])}]({url})** — {text}")
         except Exception:
             pass
 
@@ -1105,23 +1147,21 @@ async def tool_web_search(args: dict) -> str:
         if status == 200:
             data = json.loads(body)
             hits = data.get("query", {}).get("search", [])
-            if hits:
-                if parts:
-                    parts.append("")
-                for h in hits:
-                    snippet = re.sub(r"<[^>]+>", "", h.get("snippet", ""))
-                    title = h.get("title", "")
-                    parts.append(
-                        f"- {title}\n  https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}\n"
-                        f"  {snippet}"
-                    )
+            if hits and parts:
+                parts.append("")
+            for h in hits:
+                snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", h.get("snippet", "")))
+                title = clean_title(h.get("title", ""))
+                url = "https://en.wikipedia.org/wiki/" + urllib.parse.quote(
+                    str(h.get("title", "")).replace(" ", "_"))
+                parts.append(f"- **[{title}]({url})**" + (f" — {snippet}" if snippet else ""))
     except Exception:
         pass
 
     if not parts:
-        return (f"no web results for '{query}' (no-key search is limited; set JARVIS_SEARX_URL "
-                "for full web results)")
-    return _truncate("\n".join(parts))
+        return (f"🔍 No solid results for '{query}' — no-key search is limited; set JARVIS_SEARX_URL "
+                "for full web results.")
+    return _truncate(f"🌐 **Results for \"{query}\"**\n" + "\n".join(parts))
 
 
 async def tool_fetch_url(args: dict) -> str:
@@ -1148,18 +1188,39 @@ async def tool_weather(args: dict) -> str:
             x["value"] for x in (area.get("areaName", [{}])[0], area.get("country", [{}])[0]) if x.get("value")
         )
         desc = cur["weatherDesc"][0]["value"]
-        lines = [
-            f"{place or 'local'}: {cur['temp_C']}°C (feels {cur['FeelsLikeC']}°C), {desc}",
-            f"humidity {cur['humidity']}%, wind {cur['windspeedKmph']} km/h, pressure {cur['pressure']} hPa",
-        ]
+        emoji = _weather_emoji(desc)
+        lines = [f"{emoji} **{place or 'your area'}** — {desc}"]
+        lines.append(f"- **Now** {cur['temp_C']}°C (feels {cur['FeelsLikeC']}°C)"
+                     f" · humidity {cur['humidity']}% · wind {cur['windspeedKmph']} km/h")
         for day in data.get("weather", [])[:3]:
+            try:
+                day_name = datetime.strptime(day["date"], "%Y-%m-%d").strftime("%a")
+            except Exception:
+                day_name = day["date"]
             lines.append(
-                f"{day['date']}: {day['mintempC']}–{day['maxtempC']}°C, "
+                f"- **{day_name}** {day['mintempC']}–{day['maxtempC']}°C · "
                 f"{day['hourly'][4]['weatherDesc'][0]['value']}"
             )
         return "\n".join(lines)
     except Exception as exc:
         return f"error: weather lookup failed ({exc})"
+
+
+def _weather_emoji(desc: str) -> str:
+    d = desc.lower()
+    if "thunder" in d or "storm" in d:
+        return "⛈️"
+    if "rain" in d or "drizzle" in d or "shower" in d:
+        return "🌧️"
+    if "snow" in d or "sleet" in d or "ice" in d:
+        return "❄️"
+    if "fog" in d or "mist" in d or "haze" in d:
+        return "🌫️"
+    if "cloud" in d or "overcast" in d:
+        return "☁️"
+    if "sunny" in d or "clear" in d:
+        return "☀️"
+    return "🌤️"
 
 
 # ---------------------------------------------------------------------------
@@ -1172,21 +1233,23 @@ async def tool_remember(args: dict) -> str:
     if not key or not value:
         return "error: key and value are required"
     memory.set_fact(key.lower(), value)
-    return f"remembered: {key} = {value}"
+    return f"🧠 Remembered **{key}** — {value}"
 
 
 async def tool_recall(args: dict) -> str:
     key = (args.get("key") or "").strip().lower()
     if key:
         value = memory.get_fact(key)
-        return f"{key}: {value}" if value else f"nothing stored under '{key}'"
+        return f"🧠 **{key}** — {value}" if value else f"🧠 Nothing stored under '{key}'."
     facts = memory.list_facts()
-    return _truncate("\n".join(f"- {f['key']}: {f['value']}" for f in facts) or "memory is empty")
+    return _truncate("\n".join(f"- **{f['key']}** — {f['value']}" for f in facts)
+                     or "🧠 Memory is empty — tell me to remember things and I will.")
 
 
 async def tool_forget(args: dict) -> str:
     key = (args.get("key") or "").strip().lower()
-    return f"forgot '{key}'" if memory.delete_fact(key) else f"nothing stored under '{key}'"
+    return (f"🧠 Forgot '{key}'." if memory.delete_fact(key)
+            else f"🧠 Nothing stored under '{key}'.")
 
 
 # ---------------------------------------------------------------------------

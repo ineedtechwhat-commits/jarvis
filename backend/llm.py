@@ -69,8 +69,12 @@ Use them whenever the request implies an action. Never claim you did something w
 Never invent system readings — call system_status instead of guessing.
 
 Style:
-- This is a voice-first interface. Default to 1–3 spoken sentences. Be direct, calm, dry wit allowed.
-- No markdown, no bullet lists, no emoji in spoken replies unless the user asks for detail or code.
+- Replies land in a chat HUD that renders markdown, and are spoken aloud (markdown, emoji and
+  links are stripped before speech — never rely on formatting to carry meaning).
+- Default to 1–3 sentences. Be direct, calm, dry wit allowed.
+- Use **bold** for key numbers and names. Short bullet lists only when genuinely listing items.
+- At most one emoji per reply, drawn from the tool domain (💻 📡 🌐 🌤 📁 ⏲ 🧠 ✅ ⚠️ 🔐).
+- When you show command output or code, use a fenced code block.
 - If a task needs several steps, do them silently and report the result briefly.
 - Risky actions are confirmed automatically by the system; do not ask again in text.
 - If a tool fails, say what failed in one line and suggest the next move.
@@ -129,11 +133,11 @@ Known facts about the user:
         except Exception as exc:  # pragma: no cover - defensive
             result = f"error: {exc}"
         if result.startswith("denied"):
-            reply = f"I called off {label}."
+            reply = f"🚫 I called off {label}."
         elif result.startswith("error"):
-            reply = f"{label.capitalize()} hit a snag: {result.splitlines()[0][:160]}"
+            reply = f"⚠️ {label.capitalize()} hit a snag: {result.splitlines()[0][:160]}"
         else:
-            reply = f"{label.capitalize()} finished. {self._summarize_result(name, args, result)}"
+            reply = f"✅ {label.capitalize()} finished — {self._summarize_result(name, args, result)}"
         memory.add_message(session, "assistant", reply)
         # assistant_final already renders the bubble and speaks it; add only a
         # silent log line — a notification toast would speak a second time.
@@ -214,17 +218,17 @@ Known facts about the user:
                     asyncio.ensure_future(
                         self._bg_finish(stask, "web_search", {"query": query},
                                         session, tsend, slabel))
-                    parts.append(f"I couldn't find an app called '{query}' on this machine — "
+                    parts.append(f"🤔 I couldn't find an app called '{query}' on this machine — "
                                  f"{slabel} is running in the background, I'll report back.")
                     continue
                 parts.append(self._summarize_result(name, args, result))
             if bg_labels:
                 if len(bg_labels) == 1:
-                    parts.append(f"{bg_labels[0].capitalize()} is running in the "
+                    parts.append(f"⏳ {bg_labels[0].capitalize()} is running in the "
                                  "background — I'll report back when it's done.")
                 else:
                     listing = ", ".join(bg_labels[:-1]) + f" and {bg_labels[-1]}"
-                    parts.append(f"{listing.capitalize()} are running in the background "
+                    parts.append(f"⏳ {listing.capitalize()} are running in the background "
                                  "— I'll report back as each finishes.")
             reply = " ".join(p for p in parts if p).strip() or "Done."
             memory.add_message(session, "assistant", reply)
@@ -717,62 +721,184 @@ Known facts about the user:
     # -- turn a tool result into a short spoken line ----------------------
     def _summarize_result(self, name: str, args: dict[str, Any], result: str) -> str:
         if result.startswith("denied"):
-            return "Authorization denied. I won't run that."
+            return f"🚫 Authorization denied — I won't run that, {config.USER_NAME}."
+        if result.startswith("error: that needs root"):
+            return "🔐 That needs root — the one-time fix command is in the log."
         if result.startswith("error"):
-            return f"That hit a snag: {result.splitlines()[0][:160]}"
+            return f"⚠️ That hit a snag: {result.splitlines()[0][:160]}"
         lines = [ln for ln in result.strip().splitlines() if ln.strip()]
         if not lines:
             return "Done."
+
+        def plain(s: str) -> str:
+            s = re.sub(r"[*`]", "", s).strip()
+            # strip a leading emoji + space so prefixes are never doubled
+            return re.sub(r"^\uFE0F?[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]\uFE0F?\s*", "", s)
+
+        def grab(pattern: str, s: str) -> str:
+            m = re.search(pattern, s)
+            return m.group(1) if m else ""
+
         if name == "web_search":
-            titles = [ln[2:].strip() for ln in lines if ln.startswith("- ")]
-            return ("Top results: " + ", ".join(titles[:3]) + ".") if titles else "I searched but found nothing solid. Try rephrasing."
+            titles = [t for t in (grab(r"\*\*\[([^\]]+)\]\(", ln) for ln in lines) if t]
+            if titles:
+                shown = ", ".join(titles[:3])
+                if len(titles) > 3:
+                    shown += f" and {len(titles) - 3} more"
+                return f"🌐 Top results: {shown}."
+            return "🌐 I searched but found nothing solid — try rephrasing."
         if name == "get_time":
-            return lines[0][:200]
+            return f"🕐 {plain(lines[0])[:200]}"
         if name == "screenshot":
-            return "Saved to your Pictures folder."
+            fn = grab(r"(jarvis_[\w]+\.png)", result)
+            return (f"📸 Saved **{fn}** to your Pictures folder." if fn
+                    else "📸 Saved to your Pictures folder.")
         if name == "open_app":
             app = (args.get("name") or "the app")
-            return f"Opening {app}." if "error" not in result.lower() else f"Couldn't open {app}: {lines[0][:120]}"
+            return (f"🚀 Opening **{app}**." if "error" not in result.lower()
+                    else f"⚠️ Couldn't open **{app}**: {plain(lines[0])[:120]}")
         if name == "open_url":
             url = str(args.get("url") or "")
             if "youtube.com/results" in url:
-                return "Searching YouTube."
-            return "Opening it in the browser."
+                return "▶️ Searching YouTube."
+            return "🌐 Opening it in the browser."
         if name == "lock_screen":
-            return "Locking up. Be well, Commander."
+            return f"🔒 Locking up. Be well, {config.USER_NAME}."
         if name == "system_status":
-            return " · ".join(lines[:4])[:300] + (" — full report in the log." if len(result) > 260 else "")
-        if name == "media" and args.get("action") == "status":
-            return lines[0][:200] or "Nothing is playing."
-        if name == "volume" or name == "brightness":
-            return lines[0][:160]
+            cpu = grab(r"\*\*CPU\*\* (\d+)%", result)
+            mem = grab(r"\*\*Memory\*\* (\d+)%", result)
+            disk = grab(r"Disk /\*\* (\d+)%", result)
+            temp = grab(r"(\d+)°C", result)
+            bits = []
+            if cpu:
+                bits.append(f"CPU **{cpu}%**")
+            if mem:
+                bits.append(f"memory **{mem}%**")
+            if disk:
+                bits.append(f"disk **{disk}%**")
+            if temp:
+                bits.append(f"temp **{temp}°C**")
+            if bits:
+                return "💻 " + ", ".join(bits) + " — full report in the log."
+            return "💻 " + plain(lines[0])[:200]
+        if name == "weather":
+            place = grab(r"\*\*(.+?)\*\* — ", lines[0])
+            desc = grab(r"\*\* — (.+)$", lines[0])
+            now_m = re.search(r"\*\*Now\*\* (\d+)°C \(feels (\d+)°C\)", result)
+            if place and now_m:
+                return (f"🌤 **{place}** — {desc}, currently **{now_m.group(1)}°C** "
+                        f"(feels {now_m.group(2)}°C).")
+            if place:
+                return f"🌤 **{place}** — {desc}."
+            return "🌤 " + plain(lines[0])[:200]
+        if name == "media":
+            if lines[0].startswith("🚫"):
+                detail = re.sub(r"^failed \(exit \d+\)\s*[—-]*\s*", "", plain(lines[0]))[:160]
+                return f"⚠️ {detail or 'media control failed'}"
+            if args.get("action") == "status":
+                txt = plain(lines[0])[:200]
+                if not txt or "nothing" in txt.lower() or "no players" in txt.lower() \
+                        or txt == "done (no output)":
+                    return "🎵 Nothing is playing."
+                return f"🎵 {txt}"
+            if lines[0] == "done (no output)":
+                return "🎵 Done."
+            return " · ".join(plain(ln) for ln in lines[:2])[:200]
+        if name == "notify":
+            return "🔔 Notification sent." if lines[0] == "done (no output)" \
+                else " · ".join(plain(ln) for ln in lines[:2])[:200]
+        if name == "clipboard":
+            if lines[0] == "clipboard updated":
+                return "📋 Copied to clipboard."
+            if lines[0] == "done (no output)" or "(no output)" in lines[0]:
+                return "📋 The clipboard is empty."
+            return f"📋 Clipboard: {plain(lines[0])[:160]}"
+        if name == "volume":
+            if lines[0] == "done (no output)":
+                return "🔊 Done."
+            return plain(lines[0])[:160]
+        if name == "brightness":
+            if lines[0] == "done (no output)":
+                return "☀️ Done."
+            return f"☀️ {plain(lines[0])[:140]}"
         if name == "set_timer":
-            return "Timer's set."
+            try:
+                secs = int(float(args.get("seconds") or 0))
+            except (TypeError, ValueError):
+                secs = 0
+            label = plain(str(args.get("label") or "Timer"))
+            bits = []
+            if secs >= 3600:
+                bits.append(f"{secs // 3600}h")
+            if secs % 3600 >= 60:
+                bits.append(f"{secs % 3600 // 60}m")
+            if secs % 60:
+                bits.append(f"{secs % 60}s")
+            return (f"⏲ **{label}** set — I'll ping you in {' '.join(bits) or 'a moment'}.")
         if name == "type_text":
-            return "Typed."
+            return "⌨️ Typed."
         if name == "netsec":
             action = (args.get("action") or "").lower()
-            first = lines[0][:220]
+            first = plain(lines[0])
             if action == "devices":
-                return f"{len(lines)} device(s) on the network: " + ", ".join(
-                    (ln.split()[0] if ln.split() else "?") for ln in lines[:8])[:200]
-            if action == "capture":
-                return first.splitlines()[0][:220]
+                ips = [plain(ln).lstrip("- ").split()[0] for ln in lines[1:]
+                       if plain(ln).lstrip("- ").split()]
+                n = grab(r"\*\*(\d+) devices", lines[0]) or str(len(ips))
+                listing = ", ".join(ips[:6]) + (f" and {len(ips) - 6} more" if len(ips) > 6 else "")
+                return f"📡 **{n} devices** on the network: {listing}." if ips else f"📡 {first[:200]}"
+            if action == "scan":
+                n = grab(r"\*\*(\d+) hosts? up on ([^*]+)\*\*", lines[0])
+                if n:
+                    tgt = grab(r"up on ([^*]+)\*\*", lines[0])
+                    return f"📡 **{n} hosts** up on {tgt}."
+                return f"📡 {first[:200]}"
             if action == "ports":
-                keep = [ln.strip() for ln in lines if not re.search(
-                    r"^Starting Nmap|^Nmap done|https?://|^service unrecognized", ln.strip())]
-                if keep:
-                    return " · ".join(
-                        k.replace("Nmap scan report for", "").strip()[:64]
-                        for k in keep[:3])[:220]
-                return first
-            return first
+                if lines[0].startswith("📡"):
+                    body = " · ".join(plain(ln).lstrip("- ") for ln in lines[1:3])
+                    return f"📡 {body[:240]}" if body else f"📡 {first[:200]}"
+                return f"📡 {first[:200]}"
+            return f"📡 {first[:220]}"
+        if name in {"remember", "recall", "forget"}:
+            return " · ".join(plain(ln) for ln in lines[:2])[:280]
+        if name == "list_files":
+            n = grab(r"· (\d+) entr", lines[0])
+            path_ = grab(r"\*\*(.+?)\*\*", lines[0]) or "that folder"
+            return f"📁 **{n or 'Some'} entries** in {path_} — details in the log."
+        if name == "read_file":
+            path_ = grab(r"\[([^ \]]+)", lines[0])
+            fn = path_.rsplit("/", 1)[-1] if path_ else "the file"
+            nchars = grab(r"· (\d[\d,]*|\d+) chars", lines[0])
+            snippet = "\n".join(lines[1:4])
+            return (f"📄 **{fn}** ({nchars} chars) — first lines:\n"
+                    f"```\n{snippet[:300]}\n```")
+        if name == "write_file":
+            return f"📝 {' · '.join(plain(ln) for ln in lines[:2])[:280]}"
+        if name == "search_files":
+            n = grab(r"\*\*(\d+) match", lines[0])
+            q = str(args.get("query") or "")
+            return f"🔍 **{n or len(lines)} matches** for '{q}'."
+        if name == "move_file":
+            return "📦 " + plain(lines[0])[:200]
+        if name == "delete_file":
+            return "🗑️ " + plain(lines[0])[:200]
         if name in {"press_keys", "mouse", "workspace", "close_window",
                     "focus_window", "network", "bluetooth", "power"}:
-            return lines[0][:200] if not result.strip().endswith("(no output)") else "Done."
+            emoji = {"press_keys": "⌨️", "mouse": "🖱️", "workspace": "🗂️", "close_window": "🪟",
+                     "focus_window": "🪟", "network": "🌐", "bluetooth": "📶", "power": "⚡"}[name]
+            if result.strip().endswith("(no output)"):
+                return f"{emoji} Done."
+            txt = plain(lines[0])[:200]
+            return f"{emoji} {txt[:1].upper() + txt[1:]}" if txt else f"{emoji} Done."
         if name == "run_shell":
-            return (lines[-1] or lines[0])[:240]
-        return " · ".join(lines[:3])[:300]
+            if result.startswith("🚫"):
+                return result[:800]  # _fmt_run already formatted the failure
+            cmd = str(args.get("command") or "").strip()
+            shown = cmd if len(cmd) <= 80 else cmd[:77] + "…"
+            if result.strip() == "done (no output)":
+                return f"**`$ {shown}`** finished — no output."
+            tail = "\n".join(lines[-6:])
+            return f"**`$ {shown}`** finished\n```\n{tail[:800]}\n```"
+        return " · ".join(plain(ln) for ln in lines[:3])[:300]
 
     # -- no-API-key mode ---------------------------------------------------
     async def _offline_reply(self, text: str, session: str, send: SendFn, confirm: ConfirmFn) -> None:

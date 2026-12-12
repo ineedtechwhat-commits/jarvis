@@ -22,10 +22,12 @@ _failed = False
 
 # Markdown / emoji / URL scrubbing so Piper never speaks decoration.
 _MD_PATTERNS = [
-    (re.compile(r"```[\s\S]*?```"), " code block. "),
+    (re.compile(r"```[\w+-]*\n?([\s\S]*?)```"), r" \1 "),  # keep code content
     (re.compile(r"`([^`]+)`"), r"\1"),
     (re.compile(r"\[([^\]]+)\]\([^)]+\)"), r"\1"),
     (re.compile(r"https?://\S+"), " link. "),
+    (re.compile(r"(?m)^\s*[-•*]\s+"), " "),               # bullet markers
+    (re.compile(r"\$\s+"), " "),               # shell prompt "$ cmd" → "cmd"
     (re.compile(r"[*_#>|~]"), " "),
     (re.compile(r"[\u2500-\u257f]"), " "),     # box-drawing
     (re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F]"), " "),  # emoji/symbols

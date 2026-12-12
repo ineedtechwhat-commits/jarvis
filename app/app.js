@@ -357,10 +357,12 @@ function pickVoice() {
 
 function cleanForSpeech(text) {
   return String(text)
-    .replace(/```[\s\S]*?```/g, ' code block ')
+    .replace(/```[\w+-]*\n?([\s\S]*?)```/g, ' $1 ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, 'link')
+    .replace(/(^|\n)\s*[-•*]\s+/g, '$1')
+    .replace(/\$\s+/g, ' ')
     .replace(/[\u2500-\u257f]/g, ' ')
     .replace(/[\u{1F000}-\u{1FAFF}\u2600-\u27BF\u2B00-\u2BFF\uFE0F]/gu, ' ')
     .replace(/\s*·\s*/g, ', ')
@@ -846,7 +848,10 @@ function finishToolChip(tid, name, result, sid) {
       (!tid && c.querySelector('.tool-name')?.textContent === name && !c.classList.contains('done')));
     if (chip) {
       chip.classList.add('done');
-      const preview = String(result || '').trim().split('\n')[0].slice(0, 80);
+      const preview = String(result || '').trim().split('\n')[0]
+        .replace(/[*`]/g, '')
+        .replace(/^\s*[-•]\s+/, '')
+        .slice(0, 80);
       const slot = chip.querySelector('.tool-result');
       if (slot) slot.textContent = preview ? ' · ' + preview : '';
       if (result && chip._detail) chip._detail.textContent = String(result).slice(0, 4000);
@@ -1300,11 +1305,11 @@ function renderSettings() {
     `<div class="section">
       <div class="section-title">voice</div>
       <div class="setting">
-        <div><div class="label">Spoken replies</div><div class="desc">JARVIS talks back through the browser.</div></div>
+        <div><div class="label">Spoken replies</div><div class="desc">Piper neural voice, synthesized on this machine (browser voices as fallback).</div></div>
         <button class="switch ${ttsEnabled ? 'on' : ''}" id="sw-tts" aria-pressed="${ttsEnabled}"></button>
       </div>
       <div class="setting">
-        <div><div class="label">Voice</div><div class="desc">Pick the closest thing to a British butler.</div></div>
+        <div><div class="label">Fallback voice</div><div class="desc">Used if the server voice is unavailable — closest thing to a British butler.</div></div>
         <select id="voice-select">${voiceOptions}</select>
       </div>
       <div class="setting">
