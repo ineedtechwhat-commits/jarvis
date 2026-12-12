@@ -359,17 +359,62 @@ function cleanForSpeech(text) {
   return String(text)
     .replace(/```[\s\S]*?```/g, ' code block ')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/[*_#>|~]/g, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, 'link')
+    .replace(/[\u2500-\u257f]/g, ' ')
+    .replace(/[\u{1F000}-\u{1FAFF}\u2600-\u27BF\u2B00-\u2BFF\uFE0F]/gu, ' ')
+    .replace(/\s*·\s*/g, ', ')
+    .replace(/[*_#>|~]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function speak(text) {
-  if (!ttsEnabled || !('speechSynthesis' in window)) return;
+let ttsAudio = null;          // Piper voice: single audio element, newest wins
+let ttsFetchCtrl = null;      // aborts a synthesis request that's no longer wanted
+
+function ttsResetState() {
+  ttsSpeaking = false;
+  clearTimeout(ttsWatchdog);
+  if (state.aiState === 'SPEAKING') applyState('IDLE');
+}
+
+async function speak(text) {
+  if (!ttsEnabled) return;
   const clean = cleanForSpeech(text);
   if (!clean) return;
+
+  /* 1) Piper — the real JARVIS voice, synthesized on this machine. */
+  try {
+    if (ttsFetchCtrl) ttsFetchCtrl.abort();
+    if (ttsAudio) { ttsAudio.pause(); ttsAudio.src = ''; ttsAudio = null; }
+    ttsFetchCtrl = new AbortController();
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: clean.slice(0, 1200) }),
+      signal: ttsFetchCtrl.signal,
+    });
+    if (res.ok) {
+      const blob = await res.blob();
+      const audio = new Audio(URL.createObjectURL(blob));
+      audio.playbackRate = clamp(ttsRate, 0.5, 2);
+      ttsAudio = audio;
+      applyState('SPEAKING');
+      ttsSpeaking = true;
+      // Same watchdog contract as the browser engine: never wedge the HUD.
+      clearTimeout(ttsWatchdog);
+      ttsWatchdog = setTimeout(() => {
+        if (ttsAudio === audio && ttsSpeaking) ttsResetState();
+      }, Math.min(150000, 6000 + clean.split(/\s+/).length * 900));
+      audio.onended = () => { if (ttsAudio === audio) { ttsAudio = null; ttsResetState(); } };
+      audio.onerror = () => { if (ttsAudio === audio) { ttsAudio = null; ttsResetState(); } };
+      await audio.play();
+      return;
+    }
+  } catch { /* fall through to the browser engine */ }
+
+  /* 2) Browser speechSynthesis fallback. */
+  if (!('speechSynthesis' in window)) return;
   try {
     window.speechSynthesis.cancel();
     clearTimeout(ttsWatchdog);
@@ -395,6 +440,8 @@ function speak(text) {
 function stopSpeaking() {
   clearTimeout(ttsWatchdog);
   ttsSpeaking = false;
+  if (ttsFetchCtrl) { try { ttsFetchCtrl.abort(); } catch { /* ignore */ } ttsFetchCtrl = null; }
+  if (ttsAudio) { try { ttsAudio.pause(); ttsAudio.src = ''; } catch { /* ignore */ } ttsAudio = null; }
   try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
   if (state.aiState === 'SPEAKING') applyState('IDLE');
 }

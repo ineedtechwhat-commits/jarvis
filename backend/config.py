@@ -85,6 +85,10 @@ METRICS_INTERVAL = float(_str("JARVIS_METRICS_INTERVAL", "2.0"))
 STT_MODEL = _str("JARVIS_STT_MODEL", "base.en")
 STT_ENABLED = _bool("JARVIS_STT_ENABLED", True)
 
+# --- Speech synthesis (Piper, fully local) ----------------------------------
+# Voice name or path: a .onnx file, or a model name inside backend/voice/.
+TTS_VOICE = _str("JARVIS_TTS_VOICE", "en_GB-alan-medium")
+
 # Optional SearXNG instance for richer web search, e.g. http://127.0.0.1:8888
 SEARX_URL = _str("JARVIS_SEARX_URL", "")
 

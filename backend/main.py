@@ -12,7 +12,7 @@ from pathlib import Path
 
 import psutil
 from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import config, memory, tools
@@ -267,6 +267,53 @@ async def stt(file: UploadFile = File(...)):
         return JSONResponse({"error": f"transcription failed: {exc}"}, status_code=500)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Text-to-speech (Piper, fully local neural voice)
+# ---------------------------------------------------------------------------
+
+_tts_warm = False
+
+
+@app.on_event("startup")
+async def _tts_startup() -> None:
+    """Preload the Piper voice in the background so the first reply speaks fast."""
+    global _tts_warm
+
+    async def warm():
+        global _tts_warm
+        from . import tts as tts_mod
+        ok = await asyncio.to_thread(tts_mod.warmup)
+        _tts_warm = ok
+        print(f"[tts] piper voice {'ready' if ok else 'unavailable'}", flush=True)
+
+    asyncio.create_task(warm())
+
+
+@app.post("/api/tts")
+async def tts_post(payload: dict | None = None):
+    return await _tts_serve((payload or {}).get("text", ""))
+
+
+@app.get("/api/tts")
+async def tts_get(text: str = ""):
+    return await _tts_serve(text)
+
+
+async def _tts_serve(text: str):
+    from . import tts as tts_mod
+
+    if not text.strip():
+        return JSONResponse({"error": "text is required"}, status_code=400)
+    wav = await asyncio.to_thread(tts_mod.speak_wav, text, 1.0)
+    if wav is None:
+        return JSONResponse({"error": "tts unavailable"}, status_code=503)
+    return Response(
+        content=wav,
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store", "X-Tts-Warm": "1" if _tts_warm else "0"},
+    )
 
 
 # ---------------------------------------------------------------------------
