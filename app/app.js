@@ -216,7 +216,9 @@ function createOrb(host) {
     burst = Math.max(0, burst - dt * 1.7);
     const target = targetIntensity() + burst;
     intensity += (target - intensity) * Math.min(1, dt * 4.4);
-    host.update({ intensity: Math.round(intensity * 1000) / 1000 });
+    if (typeof host.update === 'function') {
+      host.update({ intensity: Math.round(intensity * 1000) / 1000 });
+    }
 
     requestAnimationFrame(frame);
   }
@@ -679,6 +681,7 @@ function createMessage(role, text, opts = {}) {
 
   box.appendChild(msg);
   if (opts.animate !== false) scrollChat();
+  layoutStage();
   return { msg, body, meta };
 }
 
@@ -1668,6 +1671,7 @@ function resetSession() {
   if (box) box.innerHTML = '';
   streamMsg = null; streamBody = null; streamBuf = ''; toolMsg = null; toolBox = null;
   state.logs = [];
+  layoutStage();
   closePanel();
   toast('New session', 'Fresh conversation started.');
   try { ws?.close(); } catch { /* reconnect handler will dial the new session */ }
@@ -1728,6 +1732,52 @@ function tickClock() {
 
 let orb = null;
 
+/* The orb owns the free band between the top bar and the chat dock. The dock
+   grows upward as messages arrive, so measure it and shrink/re-center the orb
+   instead of letting the conversation render on top of it. */
+function layoutStage() {
+  const dock = $('#dock');
+  if (!dock) return;
+  const vh = window.innerHeight;
+  const topbar = document.querySelector('.topbar');
+  const topbarBottom = Math.round(topbar?.getBoundingClientRect().bottom || 64);
+  const stageTop = Math.max(72, topbarBottom + 10);
+  const gap = 14;
+  const dockTop = Math.min(
+    Math.round(dock.getBoundingClientRect().top),
+    vh - 60,
+  );
+  const band = Math.max(96, dockTop - gap - stageTop);
+  const size = Math.max(96, Math.round(Math.min(
+    band * 0.96,
+    window.innerWidth * 0.8,
+    vh * 0.64,
+    760,
+  )));
+  const sig = `${stageTop}|${dockTop}|${size}`;
+  if (sig === layoutStage.sig) return;
+  layoutStage.sig = sig;
+  const root = document.documentElement.style;
+  root.setProperty('--stage-top', stageTop + 'px');
+  root.setProperty('--dock-top', dockTop + 'px');
+  root.setProperty('--orb-size', size + 'px');
+}
+
+function setupStageLayout() {
+  layoutStage();
+  const dock = $('#dock');
+  const topbar = document.querySelector('.topbar');
+  if ('ResizeObserver' in window) {
+    const ro = new ResizeObserver(layoutStage);
+    if (dock) ro.observe(dock);
+    if (topbar) ro.observe(topbar);
+  }
+  window.addEventListener('resize', layoutStage);
+  window.addEventListener('load', layoutStage);
+  document.fonts?.ready?.then(layoutStage).catch(() => {});
+  setTimeout(layoutStage, 240);
+}
+
 function init() {
   // theme
   const savedAccent = store.get('accent', 'teal');
@@ -1735,6 +1785,7 @@ function init() {
   if (store.get('reduced', '0') === '1') document.body.classList.add('reduced-motion');
 
   orb = createOrb($('#orb'));
+  setupStageLayout();
 
   // voice
   loadVoices();
