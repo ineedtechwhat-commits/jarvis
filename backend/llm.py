@@ -79,6 +79,60 @@ Known facts about the user:
 {fact_txt}
 """
 
+    # -- background jobs ----------------------------------------------------
+    def _bg_label(self, name: str, args: dict[str, Any]) -> str:
+        """Human label for a long-running job, used in acks and completion."""
+        if name == "netsec":
+            action = (args.get("action") or "").lower()
+            target = (args.get("target") or "").strip()
+            labels = {
+                "scan": "a network scan",
+                "devices": "a device sweep",
+                "ports": f"a port scan of {target or 'the target'}",
+                "capture": "an access-point capture",
+                "deauth": "the deauth frames",
+                "crack": "the handshake crack",
+            }
+            return labels.get(action, "a network job")
+        if name == "run_shell":
+            cmd = (args.get("command") or "").strip()
+            return f"the command '{cmd[:48]}'"
+        if name == "web_search":
+            return f"the web search for '{(args.get('query') or '')[:48]}'"
+        return name.replace("_", " ")
+
+    async def _bg_finish(self, task: "asyncio.Task[str]", name: str, args: dict[str, Any],
+                         session: str, send: SendFn, label: str) -> None:
+        """Deliver a backgrounded tool's result as a chat bubble + notification."""
+        try:
+            result = await task
+        except Exception as exc:  # pragma: no cover - defensive
+            result = f"error: {exc}"
+        if result.startswith("denied"):
+            reply = f"I called off {label}."
+        elif result.startswith("error"):
+            reply = f"{label.capitalize()} hit a snag: {result.splitlines()[0][:160]}"
+        else:
+            reply = f"{label.capitalize()} finished. {self._summarize_result(name, args, result)}"
+        memory.add_message(session, "assistant", reply)
+        # assistant_final already renders the bubble and speaks it; add only a
+        # silent log line — a notification toast would speak a second time.
+        await send({"type": "assistant_final", "text": reply})
+        await send({"type": "log", "level": "ok", "msg": f"background job done: {reply[:160]}"})
+
+    async def _run_inline(self, name: str, args: dict[str, Any], send: SendFn,
+                          confirm: ConfirmFn) -> tuple[bool, Any]:
+        """Run a tool inline if it finishes within SYNC_TOOL_BUDGET. Anything
+        slower keeps running as a background task; returns (False, task)."""
+        task = asyncio.ensure_future(self._execute_tool(name, args, send, confirm))
+        done, _pending = await asyncio.wait({task}, timeout=config.SYNC_TOOL_BUDGET)
+        if done:
+            try:
+                return True, task.result()
+            except Exception as exc:  # pragma: no cover - defensive
+                return True, f"error: {exc}"
+        return False, task
+
     # -- public entry ------------------------------------------------------
     async def respond(self, text: str, session: str, send: SendFn, confirm: ConfirmFn) -> None:
         memory.add_message(session, "user", text)
@@ -87,21 +141,48 @@ Known facts about the user:
         # This gives ~0ms perceived latency for apps, volume, media, screenshots,
         # status, timers and shell commands instead of waiting on a network turn.
         # Multiple commands in one breath ("open firefox and take a screenshot")
-        # are chained and executed in order.
+        # are chained and executed in order. Anything slower than SYNC_TOOL_BUDGET
+        # (nmap sweeps, captures, long shell jobs) drops to the background: the
+        # user can keep chatting and JARVIS reports back when each job finishes.
         commands = self._match_commands(text)
         if commands:
             parts: list[str] = []
+            bg_labels: list[str] = []
             for name, args in commands:
-                result = await self._execute_tool(name, args, send, confirm)
+                done, outcome = await self._run_inline(name, args, send, confirm)
+                if not done:
+                    label = self._bg_label(name, args)
+                    bg_labels.append(label)
+                    asyncio.ensure_future(
+                        self._bg_finish(outcome, name, args, session, send, label))
+                    continue
+                result = outcome
                 if name == "open_app" and result.startswith("error: no installed application"):
                     # Recover gracefully: search the web instead of dead-ending.
                     query = args.get("name") or ""
-                    search_result = await self._execute_tool(
+                    sdone, sres = await self._run_inline(
                         "web_search", {"query": query}, send, confirm)
+                    if sdone:
+                        search_summary = self._summarize_result("web_search", {}, sres)
+                    else:
+                        slabel = self._bg_label("web_search", {"query": query})
+                        bg_labels.append(slabel)
+                        asyncio.ensure_future(
+                            self._bg_finish(sres, "web_search", {"query": query},
+                                            session, send, slabel))
+                        search_summary = "the search is running in the background"
                     parts.append(f"I couldn't find an app called '{query}' on this machine, "
-                                 f"so I searched the web. {self._summarize_result('web_search', {}, search_result)}")
+                                 f"so I searched the web. {search_summary}")
                     continue
                 parts.append(self._summarize_result(name, args, result))
+            if bg_labels:
+                if len(bg_labels) == 1:
+                    parts.append(f"{bg_labels[0].capitalize()} is running in the "
+                                 "background — I'll report back when it's done.")
+                else:
+                    listing = ", ".join(bg_labels[:-1]) + f" and {bg_labels[-1]}"
+                    parts.append(f"{listing.capitalize()} are running in the background "
+                                 "— I'll report back as each finishes.")
             reply = " ".join(p for p in parts if p).strip() or "Done."
             memory.add_message(session, "assistant", reply)
             await send({"type": "assistant_final", "text": reply})
@@ -147,17 +228,27 @@ Known facts about the user:
 
             for tc in tool_calls:
                 name, args = tc["name"], tc["args"]
-                result = await self._execute_tool(name, args, send, confirm)
+                done, outcome = await self._run_inline(name, args, send, confirm)
+                if done:
+                    result = outcome
+                else:
+                    label = self._bg_label(name, args)
+                    asyncio.ensure_future(
+                        self._bg_finish(outcome, name, args, session, send, label))
+                    result = (f"The tool is still running in the background. Do NOT wait "
+                              f"for it or call it again — tell {config.USER_NAME} the job "
+                              f"started and that you'll report back when it finishes.")
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
                     "content": result,
                 })
 
-        # Ran out of steps
-        memory.add_message(session, "assistant", "Task chain limit reached.")
+        # Ran out of steps (32 by default — very rare)
+        memory.add_message(session, "assistant", "Long task paused at the step limit.")
         await send({"type": "assistant_final",
-                    "text": "I hit my action limit on that one. Narrow it down and I'll finish it."})
+                    "text": "That was a marathon, so I've paused after a long run of steps. "
+                            "Say 'continue' and I'll pick up where I left off."})
 
     # -- one streamed model turn ------------------------------------------
     async def _stream_turn(self, messages: list[dict], send: SendFn) -> tuple[str, list[dict]]:
@@ -286,7 +377,12 @@ Known facts about the user:
         stays a single query.
         """
         cleaned = self._clean(text)
-        if not cleaned or len(cleaned) > 190:
+        if not cleaned:
+            return []
+        # Long single utterances are conversation, not a command chain — but
+        # long MULTI-command chains (ten actions in one breath) are legit.
+        pre_segments = [s.strip() for s in self._SPLIT_RE.split(cleaned) if s.strip()]
+        if (len(cleaned) > 190 and len(pre_segments) < 2) or len(cleaned) > 600:
             return []
         # 'type …' keeps the raw text verbatim: case, punctuation, spelling.
         if re.match(r"^(?:type|write)\s+", cleaned):
@@ -301,6 +397,11 @@ Known facts about the user:
             if all(mc for *_, mc in pairs) and len(pairs) >= 2:
                 return [mc for _, _, mc in pairs]
         whole = self._match_command(cleaned, text.strip())
+        if whole and len(pre_segments) > 1 and whole[0] == "run_shell":
+            # Multi-clause sentence that didn't fully route ("run sleep 5 and make
+            # coffee") — running the leftovers as one shell command would be
+            # garbage. Let the conversational path handle it instead.
+            whole = None
         return [whole] if whole else []
 
     def _match_command(self, text: str, raw: str | None = None) -> tuple[str, dict[str, Any]] | None:

@@ -103,6 +103,7 @@ class Client:
         self.session = session or f"session-{uuid.uuid4().hex[:8]}"
         self.pending: dict[str, asyncio.Future] = {}
         self.task: asyncio.Task | None = None
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
 
     async def send(self, payload: dict) -> None:
         try:
@@ -146,12 +147,23 @@ class Client:
         finally:
             await self.send({"type": "state", "state": "IDLE"})
 
+    async def _work_loop(self) -> None:
+        """Process queued user texts one at a time. Long jobs drop to the
+        background inside respond(), so this loop rarely blocks for long."""
+        while True:
+            text = await self._queue.get()
+            try:
+                await self.handle_user_text(text)
+            finally:
+                self._queue.task_done()
+
     async def run(self) -> None:
         await self.ws.accept()
         clients.add(self)
         await self.send({"type": "hello", "config": config.public_config(), "session": self.session})
         await self.send(_gather_metrics())
         metrics_task = asyncio.create_task(self.metrics_loop())
+        self.task = asyncio.create_task(self._work_loop())
 
         try:
             while True:
@@ -164,11 +176,17 @@ class Client:
 
                 if kind == "user_text":
                     text = str(msg.get("text") or "")
-                    if self.task and not self.task.done():
-                        await self.send({"type": "log", "level": "warn",
-                                         "msg": "Still working on the previous command — hold on."})
+                    if not text.strip():
                         continue
-                    self.task = asyncio.create_task(self.handle_user_text(text))
+                    depth = self._queue.qsize()
+                    if depth >= 8:
+                        await self.send({"type": "log", "level": "warn",
+                                         "msg": "Too many queued messages — finish those first."})
+                        continue
+                    if depth:
+                        await self.send({"type": "log", "level": "info",
+                                         "msg": "Queued — I'll take it right after the current task."})
+                    self._queue.put_nowait(text)
 
                 elif kind == "confirm_response":
                     fut = self.pending.get(msg.get("id"))

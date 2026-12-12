@@ -66,7 +66,11 @@ WAKE_WORD = _str("JARVIS_WAKE_WORD", "jarvis")
 # --- Behaviour -------------------------------------------------------------
 CONFIRM_RISKY = _bool("JARVIS_CONFIRM_RISKY", True)
 SHELL_TIMEOUT = int(_str("JARVIS_SHELL_TIMEOUT", "30"))
-MAX_TOOL_STEPS = int(_str("JARVIS_MAX_TOOL_STEPS", "8"))
+MAX_TOOL_STEPS = int(_str("JARVIS_MAX_TOOL_STEPS", "32"))
+# How long a tool may run inline before it drops to the background and JARVIS
+# replies "running in the background, I'll report back". Keep above the slowest
+# fast tool (web_search) so snappy actions still feel instant.
+SYNC_TOOL_BUDGET = float(_str("JARVIS_SYNC_BUDGET", "6"))
 HISTORY_MESSAGES = int(_str("JARVIS_HISTORY_MESSAGES", "24"))
 METRICS_INTERVAL = float(_str("JARVIS_METRICS_INTERVAL", "2.0"))
 
